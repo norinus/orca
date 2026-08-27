@@ -10,12 +10,17 @@ import {
   type NativeChatLineDecoder
 } from '../../native-chat/transcript-tail-reader'
 import { transcriptFallbackId } from '../../native-chat/transcript-fallback-id'
+import type { IFilesystemProvider } from '../../providers/types'
 import {
   boundWorkerTranscriptMessages,
   clampWorkerTranscriptLimit
 } from './worker-transcript-payload'
+import {
+  readRemoteWorkerTranscript,
+  MAX_REMOTE_TRANSCRIPT_SCAN_BYTES
+} from './worker-transcript-remote-read'
 
-const MAX_FORWARD_TRANSCRIPT_SCAN_BYTES = 8 * 1024 * 1024
+const MAX_FORWARD_TRANSCRIPT_SCAN_BYTES = MAX_REMOTE_TRANSCRIPT_SCAN_BYTES
 
 type WorkerTranscriptReadFailure = {
   ok: false
@@ -41,6 +46,8 @@ export async function readWorkerTranscript(args: {
   offset?: number
   endOffset?: number
   limit?: number
+  /** Remote execution-host provider. When present no local filesystem lookup occurs. */
+  filesystemProvider?: IFilesystemProvider
 }): Promise<WorkerTranscriptReadResult> {
   const transcriptAgent = resolveNativeChatTranscriptAgent(args.agent)
   if (!transcriptAgent) {
@@ -51,6 +58,16 @@ export async function readWorkerTranscript(args: {
     return { ok: false, reason: 'provider_unsupported', warnings: [] }
   }
   let filePath: string | null
+  if (args.filesystemProvider) {
+    // A remote provider can only read the hook-attested path. Never search the
+    // desktop's provider roots for a remote session (same-path sentinels are a
+    // real authority boundary, not merely a portability concern).
+    filePath = args.transcriptPath?.trim() || null
+    if (!filePath) {
+      return { ok: false, reason: 'remote_capability_unavailable', warnings: [] }
+    }
+    return readRemoteWorkerTranscript(args, filePath, decode)
+  }
   try {
     filePath = await resolveSessionFilePath(args.agent, args.sessionId, {
       transcriptPath: args.transcriptPath

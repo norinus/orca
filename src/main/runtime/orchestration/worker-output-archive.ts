@@ -1,11 +1,17 @@
 import type { AgentType, NativeChatMessage } from '../../../shared/native-chat-types'
 import type { OrcaRuntimeService } from '../orca-runtime'
 import { OrchestrationError } from './orchestration-error'
+import type {
+  WorkerTerminalArchiveRow,
+  WorkerTerminalArchiveStatus
+} from './worker-terminal-ownership'
 import {
   MAX_WORKER_TRANSCRIPT_MESSAGE_LIMIT,
   redactWorkerTerminalLines
 } from './worker-transcript-payload'
 import { readWorkerTranscript } from './worker-transcript-read'
+import { getSshFilesystemProvider } from '../../providers/ssh-filesystem-dispatch'
+import { isWslHookRelayConnectionId } from '../../../shared/wsl-hook-relay-contract'
 
 // Bound the durable copy of raw terminal output; the tail end is the evidence that matters.
 const TERMINAL_ARCHIVE_MAX_CHARS = 262_144
@@ -35,6 +41,11 @@ export type WorkerTerminalTailArchive = {
   truncated: boolean
   terminalStatus: string
   warnings: string[]
+  /** Transcript-first attempt provenance preserved across release handoff. */
+  fallbackReason?: string
+  sourceExact?: boolean
+  contentComplete?: boolean
+  clipping?: string[]
 }
 
 export type WorkerOutputArchiveCapture =
@@ -44,6 +55,20 @@ export type WorkerOutputArchiveCapture =
       status: 'captured'
     }
   | { kind: 'terminal_tail'; content: WorkerTerminalTailArchive; status: 'captured' | 'empty' }
+
+export function summarizeWorkerOutputArchive(archive: WorkerTerminalArchiveRow): {
+  source: 'transcript' | 'terminal'
+  status: Extract<WorkerTerminalArchiveStatus, 'captured' | 'empty'>
+} {
+  if (archive.kind === 'transcript_pin') {
+    return { source: 'transcript', status: 'captured' }
+  }
+  const content = JSON.parse(archive.content) as WorkerTerminalTailArchive
+  return {
+    source: 'terminal',
+    status: content.lines.every((line) => line.trim() === '') ? 'empty' : 'captured'
+  }
+}
 
 // Freezes an inspectable output source before the live PTY is closed. Prefers the exact
 // hook-reported provider transcript; falls back to bounded redacted terminal output. Throws
@@ -55,25 +80,41 @@ export async function captureWorkerOutputArchive(args: {
   attachedAtMs: number
 }): Promise<WorkerOutputArchiveCapture> {
   const session = args.runtime.getExactWorkerProviderSession(args.terminalHandle, args.attachedAtMs)
+  let transcriptFallbackReason: string = 'session_not_reported'
   if (session) {
-    const snapshot = await readWorkerTranscript({
-      agent: session.agent,
-      sessionId: session.providerSession.id,
-      transcriptPath: session.providerSession.transcriptPath,
-      limit: MAX_WORKER_TRANSCRIPT_MESSAGE_LIMIT
-    }).catch(() => null)
-    if (snapshot?.ok && snapshot.messages.length > 0) {
-      return {
-        kind: 'transcript_pin',
-        status: 'captured',
-        content: {
-          version: 2,
-          agent: session.agent,
-          processIncarnation: session.processIncarnation,
-          messages: snapshot.messages,
-          limited: snapshot.limited,
-          warnings: snapshot.warnings
+    const remoteConnectionId =
+      session.connectionId && !isWslHookRelayConnectionId(session.connectionId)
+        ? session.connectionId
+        : null
+    const remoteFilesystemProvider = remoteConnectionId
+      ? getSshFilesystemProvider(remoteConnectionId)
+      : undefined
+    if (remoteConnectionId && !remoteFilesystemProvider) {
+      transcriptFallbackReason = 'remote_capability_unavailable'
+    } else {
+      const snapshot = await readWorkerTranscript({
+        agent: session.agent,
+        sessionId: session.providerSession.id,
+        transcriptPath: session.providerSession.transcriptPath,
+        limit: MAX_WORKER_TRANSCRIPT_MESSAGE_LIMIT,
+        filesystemProvider: remoteFilesystemProvider
+      }).catch(() => null)
+      if (snapshot?.ok && snapshot.messages.length > 0) {
+        return {
+          kind: 'transcript_pin',
+          status: 'captured',
+          content: {
+            version: 2,
+            agent: session.agent,
+            processIncarnation: session.processIncarnation,
+            messages: snapshot.messages,
+            limited: snapshot.limited,
+            warnings: snapshot.warnings
+          }
         }
+      }
+      if (snapshot && !snapshot.ok) {
+        transcriptFallbackReason = snapshot.reason
       }
     }
   }
@@ -109,7 +150,14 @@ export async function captureWorkerOutputArchive(args: {
             ...redacted.warnings,
             'The live terminal buffer was empty at release; structured transcript output was unavailable.'
           ]
-        : redacted.warnings
+        : redacted.warnings,
+      fallbackReason: transcriptFallbackReason,
+      sourceExact: false,
+      contentComplete: false,
+      clipping: [
+        'terminal_fallback',
+        ...(bounded.truncated || terminal.truncated ? ['terminal_buffer'] : [])
+      ]
     }
   }
 }

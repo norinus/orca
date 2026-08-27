@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto'
-import { isOrchestrationMutation } from '../../../shared/orchestration-rpc-contract'
+import {
+  isDurableMutation,
+  isTerminalPromptMutation
+} from '../../../shared/orchestration-rpc-contract'
 import { parsePaneKey } from '../../../shared/stable-pane-id'
 import type { OrcaRuntimeService } from '../orca-runtime'
 import { OrchestrationError } from '../orchestration/orchestration-error'
@@ -13,6 +16,8 @@ export type DurableMutationInvocation = {
     payloadHash: string
   }
   recordReceipt: (receipt: unknown) => void
+  markEffectPossible: () => void
+  replayedReceipt?: unknown
 }
 
 export class OrchestrationMutationExecutor {
@@ -27,42 +32,57 @@ export class OrchestrationMutationExecutor {
     callerFingerprintOverride?: string
   ): Promise<unknown> {
     const requestId = request.orchestrationRequestId
-    if (!requestId || !isOrchestrationMutation(request.method, params)) {
+    if (!requestId || !isDurableMutation(request.method, params)) {
       return await invoke()
     }
     const callerFingerprint =
       callerFingerprintOverride ?? this.getLocalAuthenticatedCallerFingerprint()
-    const payloadHash = createHash('sha256')
-      .update(
-        JSON.stringify(
-          canonicalize({
-            method: request.method,
-            params: replayStableCallerParams(this.runtime, params)
-          })
-        )
-      )
-      .digest('hex')
+    const stableParams = replayStableCallerParams(this.runtime, params)
+    const basePayloadHash = hashCanonical({ method: request.method, params: stableParams })
     const key = `${callerFingerprint}:${requestId}`
     const db = this.runtime.getOrchestrationDb()
+    const isPromptMutation = isTerminalPromptMutation(request.method, params)
+    const existingPromptReceipt = isPromptMutation
+      ? db.getMutationReceipt(callerFingerprint, requestId)
+      : undefined
+    if (
+      existingPromptReceipt &&
+      (existingPromptReceipt.method !== request.method ||
+        readPromptBasePayloadHash(existingPromptReceipt.payload_hash) !== basePayloadHash)
+    ) {
+      throw new OrchestrationError(
+        'request_mismatch',
+        `Mutation request ${requestId} was already used with different input.`
+      )
+    }
+    const payloadHash = existingPromptReceipt
+      ? existingPromptReceipt.payload_hash
+      : isPromptMutation
+        ? `${basePayloadHash}:${hashCanonical(
+            this.runtime.getTerminalPromptRequestBinding((params as { terminal: string }).terminal)
+          )}`
+        : basePayloadHash
     const identity = { callerFingerprint, requestId, method: request.method, payloadHash }
     const atomicWorkerAcceptance =
       request.method === 'orchestration.workerStart' ||
       request.method === 'orchestration.federationAttachStart'
-    const begun = atomicWorkerAcceptance
-      ? (() => {
-          const row = db.getMutationReceipt(callerFingerprint, requestId)
-          if (!row) {
-            return { disposition: 'started' as const }
-          }
-          if (row.method !== request.method || row.payload_hash !== payloadHash) {
-            throw new OrchestrationError(
-              'request_mismatch',
-              `Mutation request ${requestId} was already used with different input.`
-            )
-          }
-          return { disposition: row.state, row }
-        })()
-      : db.beginMutationReceipt(identity)
+    const begun = existingPromptReceipt
+      ? { disposition: existingPromptReceipt.state, row: existingPromptReceipt }
+      : atomicWorkerAcceptance
+        ? (() => {
+            const row = db.getMutationReceipt(callerFingerprint, requestId)
+            if (!row) {
+              return { disposition: 'started' as const }
+            }
+            if (row.method !== request.method || row.payload_hash !== payloadHash) {
+              throw new OrchestrationError(
+                'request_mismatch',
+                `Mutation request ${requestId} was already used with different input.`
+              )
+            }
+            return { disposition: row.state, row }
+          })()
+        : db.beginMutationReceipt(identity)
     const resumedPendingMutation =
       begun.disposition === 'pending' && request.method === 'orchestration.workerRelease'
 
@@ -71,12 +91,44 @@ export class OrchestrationMutationExecutor {
       if (active) {
         return attachMutationReceipt(await active, requestId, true)
       }
-      return attachMutationReceipt(JSON.parse(begun.row.receipt ?? 'null'), requestId, true)
+      const receipt = JSON.parse(begun.row.receipt ?? 'null')
+      if (!shouldObserveReplayedPrompt(request.method, params, receipt)) {
+        return attachMutationReceipt(receipt, requestId, true)
+      }
+      const replayObservation = Promise.resolve().then(() =>
+        invoke({
+          identity,
+          recordReceipt: (result) => {
+            db.completeMutationReceipt({
+              ...identity,
+              receipt: JSON.stringify(attachMutationReceipt(result, requestId, true))
+            })
+          },
+          markEffectPossible: () => undefined,
+          replayedReceipt: receipt
+        })
+      )
+      this.inFlight.set(key, replayObservation)
+      try {
+        const observed = await replayObservation
+        const replayed = attachMutationReceipt(observed, requestId, true)
+        db.completeMutationReceipt({ ...identity, receipt: JSON.stringify(replayed) })
+        return replayed
+      } finally {
+        this.inFlight.delete(key)
+      }
     }
     if (begun.disposition === 'pending') {
       const active = this.inFlight.get(key)
       if (active) {
         return attachMutationReceipt(await active, requestId, true)
+      }
+      if (isTerminalPromptMutation(request.method, params)) {
+        throw new OrchestrationError(
+          'operation_unknown',
+          `Terminal prompt ${requestId} may have reached its exact terminal incarnation before restart. It will not be sent again.`,
+          { requestId }
+        )
       }
       if (request.method !== 'orchestration.workerRelease') {
         const recovery = getPendingWorkerStartRecovery(request.method, begun.row.receipt)
@@ -102,7 +154,16 @@ export class OrchestrationMutationExecutor {
         receipt: JSON.stringify(attachMutationReceipt(result, requestId, resumedPendingMutation))
       })
     }
-    const active = Promise.resolve().then(() => invoke({ identity, recordReceipt }))
+    let effectPossible = false
+    const active = Promise.resolve().then(() =>
+      invoke({
+        identity,
+        recordReceipt,
+        markEffectPossible: () => {
+          effectPossible = true
+        }
+      })
+    )
     this.inFlight.set(key, active)
     try {
       const result = await active
@@ -110,7 +171,10 @@ export class OrchestrationMutationExecutor {
       db.completeMutationReceipt({ ...identity, receipt: JSON.stringify(receipted) })
       return receipted
     } catch (error) {
-      if (!(error instanceof OrchestrationError && error.code === 'operation_unknown')) {
+      if (
+        (!isPromptMutation || !effectPossible) &&
+        !(error instanceof OrchestrationError && error.code === 'operation_unknown')
+      ) {
         db.discardPendingMutationReceipt(callerFingerprint, requestId)
       }
       throw error
@@ -148,6 +212,7 @@ function replayStableCallerParams(runtime: OrcaRuntimeService, params: unknown):
   }
   const source = params as Record<string, unknown>
   const result = { ...source }
+  delete result.waitSubmitMs
   for (const property of ['from', 'callerTerminalHandle'] as const) {
     const handle = source[property]
     if (typeof handle !== 'string') {
@@ -163,6 +228,29 @@ function replayStableCallerParams(runtime: OrcaRuntimeService, params: unknown):
     }
   }
   return result
+}
+
+function shouldObserveReplayedPrompt(method: string, params: unknown, receipt: unknown): boolean {
+  if (!isTerminalPromptMutation(method, params)) {
+    return false
+  }
+  const waitSubmitMs = (params as { waitSubmitMs?: unknown }).waitSubmitMs
+  if (typeof waitSubmitMs !== 'number' || waitSubmitMs <= 0) {
+    return false
+  }
+  const stages = (receipt as { send?: { prompt?: { stages?: unknown } } } | null)?.send?.prompt
+    ?.stages
+  return Array.isArray(stages) && !stages.includes('turn_started')
+}
+
+function hashCanonical(value: unknown): string {
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalize(value)))
+    .digest('hex')
+}
+
+function readPromptBasePayloadHash(payloadHash: string): string {
+  return payloadHash.split(':', 1)[0] ?? payloadHash
 }
 
 function canonicalize(value: unknown): unknown {

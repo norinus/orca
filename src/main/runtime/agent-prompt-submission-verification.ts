@@ -30,8 +30,14 @@ export type AgentPromptWaitTextCache = {
 type AgentPromptVerificationOptions = {
   baseline: AgentPromptActivity
   readActivity: () => AgentPromptActivity
-  timeoutMs?: number
+  /** Accept only a lifecycle transition reserved for this request. */
+  acceptLifecycleChange?: (current: AgentPromptActivity) => boolean
+  /** Hook evidence is valid only when the baseline was captured before this request's Enter. */
+  allowHookEvidence?: boolean
+  /** Existing-turn output proves legacy delivery, but not a durable new-turn receipt. */
+  allowOutputEvidence?: boolean
   signal?: AbortSignal
+  timeoutMs?: number
 }
 
 export function resolveAgentPromptEffectTimeoutMs(agent: TuiAgent | null | undefined): number {
@@ -77,7 +83,15 @@ export async function verifyAgentPromptSubmission(
     const current = options.readActivity()
     assertSamePromptGeneration(options.baseline, current)
     assertPromptNotBlocked(options.baseline, current)
-    if (agentPromptEffectObserved(options.baseline, current)) {
+    if (
+      agentPromptEffectAccepted(
+        options.baseline,
+        current,
+        options.acceptLifecycleChange,
+        options.allowHookEvidence,
+        options.allowOutputEvidence
+      )
+    ) {
       return
     }
     await waitForAgentPromptPoll(options.signal)
@@ -86,20 +100,33 @@ export async function verifyAgentPromptSubmission(
   const current = options.readActivity()
   assertSamePromptGeneration(options.baseline, current)
   assertPromptNotBlocked(options.baseline, current)
-  if (agentPromptEffectObserved(options.baseline, current)) {
+  if (
+    agentPromptEffectAccepted(
+      options.baseline,
+      current,
+      options.acceptLifecycleChange,
+      options.allowHookEvidence,
+      options.allowOutputEvidence
+    )
+  ) {
     return
   }
   throw new Error(AGENT_PROMPT_STALLED_ERROR)
 }
 
-function agentPromptEffectObserved(
+function agentPromptEffectAccepted(
   baseline: AgentPromptActivity,
-  current: AgentPromptActivity
+  current: AgentPromptActivity,
+  acceptLifecycleChange?: (current: AgentPromptActivity) => boolean,
+  allowHookEvidence = true,
+  allowOutputEvidence = true
 ): boolean {
+  if (current.workingSequence > baseline.workingSequence) {
+    return acceptLifecycleChange?.(current) ?? true
+  }
   return (
-    current.workingSequence > baseline.workingSequence ||
-    observedHookWorkingAfterBaseline(baseline, current) ||
-    observedDeliveryEvidence(baseline, current)
+    (allowHookEvidence && observedHookWorkingAfterBaseline(baseline, current)) ||
+    (allowOutputEvidence && observedDeliveryEvidence(baseline, current))
   )
 }
 

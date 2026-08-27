@@ -1,3 +1,4 @@
+import type { AttemptObservationStoreMethods } from './attempt-observation-store'
 import type { CoordinatorRunStoreMethods } from './coordinator-runs/coordinator-run-store'
 import type { DecisionGateStoreMethods } from './decision-gates/decision-gate-store'
 import type { DispatchCapabilityMethods } from './dispatch-context/dispatch-capability'
@@ -30,6 +31,7 @@ import type { ForeignDirectMailboxRoutingMethods } from './messages/foreign-dire
 import type { MessageInboxMethods } from './messages/message-inbox'
 import type { MessageInsertMethods } from './messages/message-insert'
 import type { MutationReceiptStoreMethods } from './mutation-receipts/mutation-receipt-store'
+import type { LifecycleTransitionMethods } from './lifecycle-transition'
 import type { QuestionThreadsMethods } from './questions/question-threads'
 import type { OrchestrationResetMethods } from './reset/orchestration-reset'
 import type { RunBindingMethods } from './runs/run-binding'
@@ -60,13 +62,15 @@ import type { WorkerTerminalReleaseMethods } from './worker-terminal/worker-term
 import type { WorkerTerminalResourceStoreMethods } from './worker-terminal/worker-terminal-resource-store'
 import type { WorkerTerminalTransferMethods } from './worker-terminal/worker-terminal-transfer'
 
-export type OrchestrationDbMethods = CreateTablesMethods &
+export type OrchestrationDbMethods = AttemptObservationStoreMethods &
+  CreateTablesMethods &
   SchemaMigrateMethods &
   SchemaColumnProbesMethods &
   MigrateLegacyContractStorageMethods &
   BackfillLegacyQuestionThreadsMethods &
   AdoptLegacyRunMethods &
   MutationReceiptStoreMethods &
+  LifecycleTransitionMethods &
   LegacyCompatibilityPrincipalsMethods &
   LegacyCompatibilityCandidatesMethods &
   LegacyWorkerCompletionMethods &

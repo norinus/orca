@@ -10,6 +10,7 @@ import type {
   RuntimeTerminalSplit,
   RuntimeTerminalWait
 } from '../../shared/runtime-types'
+import { TERMINAL_PROMPT_DELIVERY_RUNTIME_CAPABILITY } from '../../shared/protocol-version'
 import type { CommandHandler } from '../dispatch'
 import { shouldUseRendererBackedInteractiveTerminal } from '../codex-command-classification'
 import {
@@ -106,14 +107,64 @@ export const TERMINAL_HANDLERS: Record<string, CommandHandler> = {
     const text = getOptionalStringFlag(flags, 'text')
     const enter = flags.get('enter') === true
     const interrupt = flags.get('interrupt') === true
-    const result = await client.call<{ send: RuntimeTerminalSend }>('terminal.send', {
+    const promptCandidate = !!text && enter && !interrupt
+    const retryRequest = getOptionalStringFlag(flags, 'retry-request')
+    const waitSubmitSeconds = getOptionalPositiveIntegerFlag(flags, 'wait-submit')
+    if ((retryRequest || waitSubmitSeconds) && !promptCandidate) {
+      throw new RuntimeClientError(
+        'invalid_argument',
+        '--retry-request and --wait-submit require --text with --enter and without --interrupt.'
+      )
+    }
+    if (waitSubmitSeconds && waitSubmitSeconds > 3600) {
+      throw new RuntimeClientError(
+        'invalid_argument',
+        '--wait-submit must be at most 3600 seconds.'
+      )
+    }
+    const waitSubmitMs = waitSubmitSeconds ? waitSubmitSeconds * 1000 : undefined
+    if (retryRequest || waitSubmitMs) {
+      const status = await client.getCliStatus()
+      if (
+        !status.result.runtime.capabilities?.includes(TERMINAL_PROMPT_DELIVERY_RUNTIME_CAPABILITY)
+      ) {
+        throw new RuntimeClientError(
+          'incompatible_runtime',
+          'This Orca host does not support durable prompt retry or submission observation. No input was sent; update Orca on the execution host, or omit --retry-request/--wait-submit for legacy raw input.'
+        )
+      }
+    }
+    const params = {
       terminal: await getTerminalHandle(flags, cwd, client),
       text,
       enter,
       interrupt,
-      ...(text && enter && !interrupt ? { agentPrompt: true } : {}),
+      ...(promptCandidate
+        ? { agentPrompt: true as const, ...(waitSubmitMs ? { waitSubmitMs } : {}) }
+        : {}),
       client: { id: 'orca-cli', type: 'desktop' }
-    })
+    }
+    const options =
+      retryRequest || waitSubmitMs
+        ? {
+            ...(retryRequest ? { orchestrationRequestId: retryRequest } : {}),
+            ...(waitSubmitMs ? { timeoutMs: waitSubmitMs + 10_000 } : {})
+          }
+        : undefined
+    const result = options
+      ? await client.call<{ send: RuntimeTerminalSend }>('terminal.send', params, options)
+      : await client.call<{ send: RuntimeTerminalSend }>('terminal.send', params)
+    if (promptCandidate && result.result.send.accepted && !result.result.send.prompt) {
+      result.result.send.prompt = {
+        requestId: 'unsupported-old-host',
+        stages: ['input_accepted'],
+        provider: 'old-host',
+        observation: 'unsupported',
+        processIncarnation: 'unknown',
+        generation: 0,
+        baselineWorkingSequence: 0
+      }
+    }
     printResult(result, json, formatTerminalSend)
   },
   'terminal wait': async ({ flags, client, cwd, json }) => {

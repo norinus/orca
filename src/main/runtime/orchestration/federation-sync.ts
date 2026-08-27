@@ -15,6 +15,7 @@ import {
 } from './federation-ack-checkpoints'
 import { parseFederatedWorkerReportPayload } from './federation-worker-report-payload'
 import { bindCoordinatorMutationPayload } from './dispatch-message-binding'
+import { getOrchestrationPeerCapabilityCache } from './orchestration-peer-capability-cache'
 
 const MESSAGE_TYPE_SET = new Set<MessageType>(MESSAGE_TYPES)
 const FEDERATION_PULL_PAGE_SIZE = 50
@@ -174,6 +175,11 @@ async function syncFederatedDispatchPages(
       throughSequence: locallyAcknowledgedThrough
     })
   }
+  getOrchestrationPeerCapabilityCache(runtime).observeEpoch(
+    federated.peer_fingerprint,
+    pulled.runtimeEpoch
+  )
+  db.updateFederatedDispatchRuntimeEpoch(dispatchId, pulled.runtimeEpoch)
   const toWorker =
     db.getWorkerDispatch(dispatchId)?.state === 'ready'
       ? db.listPendingFederationRelay(dispatchId, 'to_worker')

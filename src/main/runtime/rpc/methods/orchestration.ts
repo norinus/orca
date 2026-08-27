@@ -436,6 +436,16 @@ function rejectFederatedExplicitTarget(params: { to?: string; run?: string }): v
   }
 }
 
+function recordReceiptBeforeNudge<T>(
+  recordMutationReceipt: ((receipt: unknown) => void) | undefined,
+  receipt: T,
+  nudge: () => void
+): T {
+  recordMutationReceipt?.(receipt)
+  nudge()
+  return receipt
+}
+
 export const ORCHESTRATION_METHODS: RpcMethod[] = [
   ...ORCHESTRATION_RUN_METHODS,
   ...ORCHESTRATION_WORKER_METHODS,
@@ -670,8 +680,7 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
               payload: params.payload ?? null
             })
           })
-          runtime.ensureOrchestrationFederationRelay(messageRunId)
-          return withSendWarnings({
+          const receipt = withSendWarnings({
             relay: {
               messageId: relay.message_id,
               sequence: relay.sequence,
@@ -680,6 +689,9 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
               accepted: true
             }
           })
+          return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
+            runtime.ensureOrchestrationFederationRelay(messageRunId)
+          )
         }
         // Point-to-point — existing single-recipient behavior
         revalidateLegacyCoordinator?.()
@@ -771,8 +783,7 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
             const code = authority.code
             const rejection =
               db.convertLifecycleMessageToRejection(msg.id, code, authority.reason) ?? msg
-            runtime.notifyMessageArrived(rejection.to_handle, rejection.type)
-            return withSendWarnings({
+            const receipt = withSendWarnings({
               message: rejection,
               lifecycle: {
                 action: 'rejected',
@@ -780,6 +791,9 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
                 reason: authority.reason
               }
             })
+            return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
+              runtime.notifyMessageArrived(rejection.to_handle, rejection.type)
+            )
           }
         }
         // Why: reconcile releases the dispatch lock before waking recipients, else a woken coordinator re-dispatches while the lock is still held.
@@ -791,16 +805,22 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
           }
           if (reconciled.action === 'rejected') {
             const rejection = db.getMessageById(msg.id) ?? msg
-            runtime.notifyMessageArrived(rejection.to_handle, rejection.type)
-            return withSendWarnings({ message: rejection, lifecycle: reconciled })
+            const receipt = withSendWarnings({ message: rejection, lifecycle: reconciled })
+            return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
+              runtime.notifyMessageArrived(rejection.to_handle, rejection.type)
+            )
           }
-          runtime.notifyMessageArrived(msg.to_handle, msg.type)
-          return withSendWarnings(
+          const receipt = withSendWarnings(
             msg.type === 'worker_done' ? { message: msg, lifecycle: reconciled } : { message: msg }
           )
+          return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
+            runtime.notifyMessageArrived(msg.to_handle, msg.type)
+          )
         }
-        runtime.notifyMessageArrived(msg.to_handle, msg.type)
-        return withSendWarnings({ message: msg })
+        const receipt = withSendWarnings({ message: msg })
+        return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
+          runtime.notifyMessageArrived(msg.to_handle, msg.type)
+        )
       }
 
       // Why: fan out one message per recipient (independent read-tracking) but share a thread_id for correlation (Section 4.5).
@@ -889,11 +909,11 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
         recipients: messages.length,
         ...(groupWarnings.length > 0 ? { warnings: groupWarnings } : {})
       }
-      recordMutationReceipt?.(receipt)
-      for (const message of messages) {
-        runtime.notifyMessageArrived(message.to_handle, message.type)
-      }
-      return receipt
+      return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () => {
+        for (const message of messages) {
+          runtime.notifyMessageArrived(message.to_handle, message.type)
+        }
+      })
     }
   }),
 
@@ -1376,7 +1396,7 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
     params: ReplyParams,
     handler: async (
       params,
-      { orchestrationCompatibilityEvidence, runtime, legacyCoordinatorRunId }
+      { orchestrationCompatibilityEvidence, runtime, legacyCoordinatorRunId, recordMutationReceipt }
     ) => {
       const db = runtime.getOrchestrationDb()
       const original = db.getMessageById(params.id)
@@ -1422,6 +1442,11 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
           body: params.body
         })
         const federated = db.getFederatedDispatch(question.dispatch_id)
+        const receipt = {
+          message: answered.message,
+          question: answered.question,
+          duplicate: answered.duplicate
+        }
         if (federated) {
           db.enqueueFederationRelay({
             dispatchId: question.dispatch_id,
@@ -1433,15 +1458,13 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
               body: params.body
             })
           })
-          runtime.ensureOrchestrationFederationRelay(run.id)
-        } else {
+          return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
+            runtime.ensureOrchestrationFederationRelay(run.id)
+          )
+        }
+        return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
           runtime.notifyMessageArrived(`dispatch:${question.dispatch_id}`, 'status')
-        }
-        return {
-          message: answered.message,
-          question: answered.question,
-          duplicate: answered.duplicate
-        }
+        )
       }
 
       db.markAsRead([original.id])
@@ -1455,8 +1478,10 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
         runId: original.run_id
       })
 
-      runtime.notifyMessageArrived(reply.to_handle, reply.type)
-      return { message: reply }
+      const receipt = { message: reply }
+      return recordReceiptBeforeNudge(recordMutationReceipt, receipt, () =>
+        runtime.notifyMessageArrived(reply.to_handle, reply.type)
+      )
     }
   }),
 
@@ -1594,7 +1619,8 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
         orchestrationCompatibilityEvidence,
         runtime,
         legacyCoordinatorRunId,
-        revalidateLegacyCoordinator
+        revalidateLegacyCoordinator,
+        orchestrationMutation
       }
     ) => {
       const db = runtime.getOrchestrationDb()
@@ -1701,9 +1727,15 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
       })
 
       let injected = false
+      let prompt
       if (params.inject) {
         try {
-          await runtime.sendTerminalAgentPrompt(to, preamble)
+          prompt = await runtime.sendTerminalAgentPrompt(to, preamble, {
+            // A delayed provider hook must not revoke an accepted Dispatch.
+            acceptQueued: true,
+            observationTimeoutMs: 0,
+            requestId: orchestrationMutation?.requestId ?? ctx.id
+          })
           injected = true
         } catch (err) {
           db.failDispatch(ctx.id, err instanceof Error ? err.message : String(err))
@@ -1713,9 +1745,14 @@ export const ORCHESTRATION_METHODS: RpcMethod[] = [
 
       // Why: returnPreamble is opt-in because the preamble is several hundred bytes most callers don't need in the response.
       if (params.returnPreamble) {
-        return { dispatch: ctx, injected, preamble }
+        return {
+          dispatch: ctx,
+          injected,
+          preamble,
+          ...(prompt?.prompt ? { prompt: prompt.prompt } : {})
+        }
       }
-      return { dispatch: ctx, injected }
+      return { dispatch: ctx, injected, ...(prompt?.prompt ? { prompt: prompt.prompt } : {}) }
     }
   }),
 

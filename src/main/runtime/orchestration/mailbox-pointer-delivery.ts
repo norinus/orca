@@ -1,36 +1,24 @@
 import { isCursorAgentTitle } from '../../../shared/agent-detection'
-import { ORCHESTRATION_DELIVERY_BATCH_LIMIT, type OrchestrationDb } from './db'
 import { formatMessagePointer } from './formatter'
-import type { OrchestrationMailboxDeliveryTarget } from './mailbox-delivery-target'
+import type { PointerDeliveryDependencies } from './mailbox-pointer-delivery-contract'
 import {
   hasUnfilteredOrchestrationWaiter,
-  messageTypeHasOrchestrationWaiter,
   shouldReleaseOrchestrationPointer,
   type OrchestrationMessageWaiter
 } from './mailbox-pointer-eligibility'
-import type { OrchestrationMailboxLeaf, OrchestrationMailboxOwner } from './mailbox-owner'
+import {
+  selectOrchestrationMailboxPointerBatch,
+  type OrchestrationMailboxPointerMessage
+} from './mailbox-pointer-batch'
+import type { OrchestrationMailboxLeaf } from './mailbox-owner'
 import {
   OrchestrationMailboxPointerState,
   type OrchestrationMailboxDeliveryFlight
 } from './mailbox-pointer-state'
 import { submitOrchestrationMailboxPointer } from './mailbox-pointer-submit'
+import type { OrchestrationMailboxPointerSubmitTarget } from './mailbox-pointer-submit'
 
 export type { OrchestrationMessageWaiter } from './mailbox-pointer-eligibility'
-
-type PointerDeliveryDependencies<TWaiter extends OrchestrationMessageWaiter> = {
-  mailboxOwner: OrchestrationMailboxOwner
-  deliveryTarget: OrchestrationMailboxDeliveryTarget
-  getDb: () => OrchestrationDb | null
-  getLeaf: (leafKey: string) => OrchestrationMailboxLeaf | undefined
-  getLeafKey: (tabId: string, leafId: string) => string
-  getLiveLeafForHandle: (handle: string) => OrchestrationMailboxLeaf
-  getMessageWaiters: (mailboxHandle: string) => ReadonlySet<TWaiter> | undefined
-  getTabTitle: (tabId: string) => string | null | undefined
-  getTerminalHandleForLeafKey: (leafKey: string) => string | undefined
-  isLeafPtyProvenAbsent: (ptyId: string) => Promise<boolean>
-  redriveMailbox: (mailboxHandle: string, reservedTypes?: ReadonlySet<string>) => void
-  writePty: (ptyId: string, data: string) => boolean | Promise<boolean>
-}
 
 export class OrchestrationMailboxPointerDelivery<TWaiter extends OrchestrationMessageWaiter> {
   private readonly state = new OrchestrationMailboxPointerState()
@@ -87,23 +75,12 @@ export class OrchestrationMailboxPointerDelivery<TWaiter extends OrchestrationMe
     if (hasUnfilteredOrchestrationWaiter(waiters)) {
       return
     }
-    const excludedTypes = new Set(options.reservedTypes)
-    for (const waiter of waiters ?? []) {
-      for (const type of waiter.typeFilter ?? []) {
-        excludedTypes.add(type)
-      }
-    }
-    const unread = db
-      .getUndeliveredUnreadMessages(mailboxHandle, undefined, {
-        excludeTypes: [...excludedTypes],
-        limit: ORCHESTRATION_DELIVERY_BATCH_LIMIT
-      })
-      .filter(
-        (message) =>
-          !options.reservedTypes?.has(message.type) &&
-          !messageTypeHasOrchestrationWaiter(waiters, message.type)
-      )
-      .slice(0, ORCHESTRATION_DELIVERY_BATCH_LIMIT)
+    const unread = selectOrchestrationMailboxPointerBatch({
+      db,
+      mailboxHandle,
+      reservedTypes: options.reservedTypes,
+      waiters
+    })
     if (unread.length === 0 || !leaf.writable || !leaf.ptyId) {
       return
     }
@@ -170,19 +147,19 @@ export class OrchestrationMailboxPointerDelivery<TWaiter extends OrchestrationMe
   private stagePointer(
     leaf: OrchestrationMailboxLeaf,
     mailboxHandle: string,
-    unread: readonly { id: string; type: string; sequence: number }[],
+    unread: readonly OrchestrationMailboxPointerMessage[],
     newestSequence: number
   ): void {
     const ptyId = leaf.ptyId
     if (!ptyId) {
       return
     }
+    const expectedTarget = this.deps.resolveSubmitTarget(leaf, ptyId)
+    if (!expectedTarget) {
+      return
+    }
     const flight = this.state.beginFlight(ptyId)
-    const writeResult = this.deps.writePty(
-      ptyId,
-      formatMessagePointer(unread.length, mailboxHandle)
-    )
-    if (typeof writeResult === 'boolean') {
+    const finishPointerWrite = (accepted: boolean): void =>
       this.finishPointerWrite(
         leaf,
         mailboxHandle,
@@ -190,35 +167,30 @@ export class OrchestrationMailboxPointerDelivery<TWaiter extends OrchestrationMe
         newestSequence,
         ptyId,
         flight,
-        writeResult
+        expectedTarget,
+        accepted
       )
+    const writeResult = this.deps.writePty(
+      ptyId,
+      formatMessagePointer(unread.length, mailboxHandle)
+    )
+    if (typeof writeResult === 'boolean') {
+      finishPointerWrite(writeResult)
       return
     }
     void writeResult
-      .then(
-        (accepted) =>
-          this.finishPointerWrite(
-            leaf,
-            mailboxHandle,
-            unread,
-            newestSequence,
-            ptyId,
-            flight,
-            accepted
-          ),
-        () =>
-          this.finishPointerWrite(leaf, mailboxHandle, unread, newestSequence, ptyId, flight, false)
-      )
+      .then(finishPointerWrite, () => finishPointerWrite(false))
       .catch(() => undefined)
   }
 
   private finishPointerWrite(
     leaf: OrchestrationMailboxLeaf,
     mailboxHandle: string,
-    unread: readonly { id: string; type: string; sequence: number }[],
+    unread: readonly OrchestrationMailboxPointerMessage[],
     newestSequence: number,
     ptyId: string,
     flight: OrchestrationMailboxDeliveryFlight,
+    expectedTarget: OrchestrationMailboxPointerSubmitTarget,
     accepted: boolean
   ): void {
     let delayedSettle = false
@@ -257,15 +229,22 @@ export class OrchestrationMailboxPointerDelivery<TWaiter extends OrchestrationMe
               mailboxOwner: this.deps.mailboxOwner,
               state: this.state,
               getDb: this.deps.getDb,
-              getLeaf: this.deps.getLeaf,
-              getLeafKey: this.deps.getLeafKey,
+              resolveSubmitTarget: this.deps.resolveSubmitTarget,
               getMessageWaiters: this.deps.getMessageWaiters,
               isLeafPtyProvenAbsent: this.deps.isLeafPtyProvenAbsent,
               writePty: this.deps.writePty,
               settle: (settledPtyId, settledFlight) => this.settle(settledPtyId, settledFlight),
               redrive: (redriveMailbox, force) => this.redrive(redriveMailbox, force)
             },
-            { leaf, mailboxHandle, messages: unread, newestSequence, ptyId, flight }
+            {
+              leaf,
+              mailboxHandle,
+              messages: unread,
+              newestSequence,
+              ptyId,
+              flight,
+              expectedTarget
+            }
           ),
         500
       )

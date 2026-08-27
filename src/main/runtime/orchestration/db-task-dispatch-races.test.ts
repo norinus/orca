@@ -74,14 +74,10 @@ describe('Task/Dispatch concurrency', () => {
     })
     first.db.markWorkerDispatchReady(started.dispatch.id)
     const sqlite = sqliteFor(first.db)
-    const prepare = sqlite.prepare.bind(sqlite)
+    const exec = sqlite.exec.bind(sqlite)
     let completionWon = false
-    vi.spyOn(sqlite, 'prepare').mockImplementation((sql) => {
-      if (
-        !completionWon &&
-        sql.includes('UPDATE dispatch_contexts') &&
-        sql.includes('failure_count')
-      ) {
+    vi.spyOn(sqlite, 'exec').mockImplementation((sql) => {
+      if (!completionWon && sql === 'BEGIN IMMEDIATE') {
         completionWon = true
         expect(
           concurrent.db.settleWorkerReport({
@@ -92,7 +88,7 @@ describe('Task/Dispatch concurrency', () => {
           })
         ).toMatchObject({ action: 'settled', duplicate: false })
       }
-      return prepare(sql)
+      return exec(sql)
     })
 
     expect(
@@ -108,6 +104,11 @@ describe('Task/Dispatch concurrency', () => {
     })
     expect(first.db.getWorkerDispatch(started.dispatch.id)?.state).toBe('succeeded')
     expect(
+      first.db
+        .getLifecycleTransitionReceipts('dispatch', started.dispatch.id)
+        .map((receipt) => receipt.kind)
+    ).not.toContain('dispatch_failed')
+    expect(
       first.db.verifyDispatchCapability({
         dispatchId: started.dispatch.id,
         capability,
@@ -115,6 +116,29 @@ describe('Task/Dispatch concurrency', () => {
         processIncarnation: 'worker:1'
       })
     ).toMatchObject({ valid: false })
+  })
+
+  it('keeps nested dispatch failure atomic with its caller transaction', () => {
+    const { db } = createDatabase()
+    const task = db.createTask({ spec: 'nested atomic failure' })
+    const dispatch = createRootDispatch(db, task.id, 'term_worker')
+    const sqlite = sqliteFor(db)
+
+    sqlite.exec('BEGIN IMMEDIATE')
+    expect(db.failDispatch(dispatch.id, 'nested failure')).toMatchObject({ status: 'failed' })
+    expect(sqlite.isTransaction).toBe(true)
+    expect(db.getLifecycleTransitionReceipts('dispatch', dispatch.id)).toEqual([
+      expect.objectContaining({ kind: 'dispatch_failed' })
+    ])
+    sqlite.exec('ROLLBACK')
+
+    expect(db.getTask(task.id)?.status).toBe('dispatched')
+    expect(db.getDispatchContextById(dispatch.id)).toMatchObject({
+      status: 'dispatched',
+      failure_count: 0,
+      last_failure: null
+    })
+    expect(db.getLifecycleTransitionReceipts('dispatch', dispatch.id)).toEqual([])
   })
 
   it('serializes reminted-pane worker authority claims', () => {

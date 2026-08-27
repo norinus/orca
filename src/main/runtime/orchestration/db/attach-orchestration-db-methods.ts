@@ -1,3 +1,4 @@
+import { attachAttemptObservationStore } from './attempt-observation-store'
 import { attachCoordinatorRunStore } from './coordinator-runs/coordinator-run-store'
 import { attachDecisionGateStore } from './decision-gates/decision-gate-store'
 import { attachDispatchCapability } from './dispatch-context/dispatch-capability'
@@ -30,6 +31,7 @@ import { attachForeignDirectMailboxRouting } from './messages/foreign-direct-mai
 import { attachMessageInbox } from './messages/message-inbox'
 import { attachMessageInsert } from './messages/message-insert'
 import { attachMutationReceiptStore } from './mutation-receipts/mutation-receipt-store'
+import { attachLifecycleTransition } from './lifecycle-transition'
 import { attachQuestionThreads } from './questions/question-threads'
 import { attachOrchestrationReset } from './reset/orchestration-reset'
 import { attachRunBinding } from './runs/run-binding'
@@ -61,6 +63,7 @@ import { attachWorkerTerminalResourceStore } from './worker-terminal/worker-term
 import { attachWorkerTerminalTransfer } from './worker-terminal/worker-terminal-transfer'
 
 export function attachOrchestrationDbMethods(ctor: { prototype: object }): void {
+  attachAttemptObservationStore(ctor)
   attachCreateTables(ctor)
   attachSchemaMigrate(ctor)
   attachSchemaColumnProbes(ctor)
@@ -68,6 +71,7 @@ export function attachOrchestrationDbMethods(ctor: { prototype: object }): void 
   attachBackfillLegacyQuestionThreads(ctor)
   attachAdoptLegacyRun(ctor)
   attachMutationReceiptStore(ctor)
+  attachLifecycleTransition(ctor)
   attachLegacyCompatibilityPrincipals(ctor)
   attachLegacyCompatibilityCandidates(ctor)
   attachLegacyWorkerCompletion(ctor)

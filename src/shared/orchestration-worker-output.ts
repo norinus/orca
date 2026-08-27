@@ -20,6 +20,8 @@ export type OrchestrationWorkerReadFallbackReason =
 export type ExactWorkerProviderSession = {
   paneKey: string
   processIncarnation: string
+  /** Accepted transport authority for the PTY; null is the local runtime. */
+  connectionId?: string | null
   agent: AgentType
   providerSession: AgentProviderSessionMetadata
   observedAt: number
@@ -45,6 +47,10 @@ export type OrchestrationWorkerReadTranscriptResult = {
     liveness?: PtyLivenessVerdict['status']
   }
   fallbackReason: null
+  /** Additive provenance/coverage metadata. */
+  sourceExact?: boolean
+  contentComplete?: boolean
+  clipping?: string[]
   warnings: string[]
   // The live PTY was released; output comes from the frozen archive source.
   archived?: boolean
@@ -62,6 +68,10 @@ export type OrchestrationWorkerReadTerminalResult = {
     liveness?: PtyLivenessVerdict['status']
   }
   fallbackReason: OrchestrationWorkerReadFallbackReason | null
+  /** Additive provenance/coverage metadata. */
+  sourceExact?: boolean
+  contentComplete?: boolean
+  clipping?: string[]
   warnings: string[]
   // The live PTY was released; output comes from the frozen archive source.
   archived?: boolean

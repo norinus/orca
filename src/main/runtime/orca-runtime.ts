@@ -94,6 +94,10 @@ import {
 } from '../../shared/agent-status-osc'
 import { buildOrchestrationTaskDisplayMetadata } from '../../shared/orchestration-task-display'
 import {
+  buildWorkerAttentionContext,
+  projectWorkerAttentionContext
+} from './orchestration/worker-attention-context'
+import {
   isTerminalInputTooLargeWithYield,
   TERMINAL_INPUT_TOO_LARGE_ERROR,
   iterateTerminalInputChunks
@@ -255,13 +259,17 @@ import {
 } from './orchestration/federation-ack-checkpoints'
 import { syncFederatedDispatch } from './orchestration/federation-sync'
 import { MailPointerRepointScheduler } from './orchestration/mail-pointer-repoint-scheduler'
-import { OrchestrationMailboxOwner } from './orchestration/mailbox-owner'
+import {
+  OrchestrationMailboxOwner,
+  type OrchestrationMailboxLeaf
+} from './orchestration/mailbox-owner'
 import { OrchestrationMailboxNotificationCoordinator } from './orchestration/mailbox-notification-coordinator'
 import { OrchestrationMailboxDeliveryTarget } from './orchestration/mailbox-delivery-target'
 import {
   OrchestrationMailboxPointerDelivery,
   type OrchestrationMessageWaiter
 } from './orchestration/mailbox-pointer-delivery'
+import type { OrchestrationMailboxPointerSubmitTarget } from './orchestration/mailbox-pointer-submit'
 import { selectExactWorkerProviderSession } from './orchestration/worker-provider-session'
 import type {
   Automation,
@@ -464,6 +472,7 @@ import {
   type RuntimeTerminalRead,
   type RuntimeTerminalRename,
   type RuntimeTerminalAgentStatus,
+  type RuntimeTerminalPromptDelivery,
   type RuntimeTerminalSend,
   type RuntimeTerminalCreate,
   type RuntimeTerminalPresentation,
@@ -2152,6 +2161,7 @@ const BRACKETED_PASTE_QUIET_MS = 1500
 // redraw cadence, and a shorter window submits mid-redraw.
 const AGENT_PROMPT_RENDER_TIMEOUT_MS = 8000
 const AGENT_PROMPT_RENDER_QUIET_MS = 1500
+const AGENT_PROMPT_CORRELATION_LIMIT_PER_PTY = 1_024
 // Why: Claude and Codex emit show-cursor after accepting bracketed paste.
 const AGENT_PROMPT_RENDER_MARKER = '\x1b[?25h'
 
@@ -3361,6 +3371,8 @@ export class OrcaRuntimeService {
       getMessageWaiters: (mailboxHandle) => this.messageWaitersByHandle.get(mailboxHandle),
       getTabTitle: (tabId) => this.tabs.get(tabId)?.title,
       getTerminalHandleForLeafKey: (leafKey) => this.handleByLeafKey.get(leafKey),
+      resolveSubmitTarget: (leaf, ptyId) =>
+        this.resolveOrchestrationPointerSubmitTarget(leaf, ptyId),
       isLeafPtyProvenAbsent: (ptyId) => this.isLeafPtyProvenAbsent(ptyId),
       redriveMailbox: (mailboxHandle, reservedTypes) =>
         this.deliverPendingMessagesForHandle(mailboxHandle, reservedTypes),
@@ -3455,6 +3467,13 @@ export class OrcaRuntimeService {
   private agentPromptPermissionSequenceByPtyId = new Map<string, number>()
   private agentPromptExplicitStatusFloorByPtyId = new Map<string, number>()
   private agentPromptSubmissionTailByPtyId = new Map<string, Promise<void>>()
+  // Lifecycle sequences are PTY-wide; keep a request owner so one observed
+  // turn cannot settle every queued prompt that shares the same baseline.
+  private agentPromptRequestBaselines = new Map<
+    string,
+    { ptyId: string; generation: number; baselineWorkingSequence: number }
+  >()
+  private agentPromptLifecycleClaims = new Map<string, string>()
   private providerSequenceInitializedPtys = new Set<string>()
   private providerSequenceOffsetByPtyId = new Map<string, number>()
   private providerSnapshotPreferredPtys = new Set<string>()
@@ -12591,6 +12610,7 @@ export class OrcaRuntimeService {
     this.agentStatusOscProcessorsByPtyId.delete(ptyId)
     this.agentPromptLifecycleByPtyId.delete(ptyId)
     this.agentPromptPermissionSequenceByPtyId.delete(ptyId)
+    this.clearAgentPromptCorrelationForPty(ptyId)
     this.clearWaitBlockedCheckState(ptyId)
     const pty = this.ptysById.get(ptyId)
     if (pty) {
@@ -12915,6 +12935,7 @@ export class OrcaRuntimeService {
 
   private advancePtyLifecycleGeneration(ptyId: string): void {
     this.ptyLifecycleGenerationById.set(ptyId, this.nextPtyLifecycleGeneration++)
+    this.clearAgentPromptCorrelationForPty(ptyId)
     // Why: a stop whose exit never arrived would otherwise stay armed across a
     // same-id respawn and label the NEXT process's crash an operator close —
     // the exact lie this cause model exists to remove.
@@ -12932,6 +12953,19 @@ export class OrcaRuntimeService {
     this.providerBufferAcquisitionsByPtyId.delete(ptyId)
     this.providerVisibleStateByPtyId.delete(ptyId)
     this.providerVisibleRetryAtByPtyId.delete(ptyId)
+  }
+
+  private clearAgentPromptCorrelationForPty(ptyId: string): void {
+    for (const key of this.agentPromptRequestBaselines.keys()) {
+      if (key.startsWith(`${ptyId}\u0000`)) {
+        this.agentPromptRequestBaselines.delete(key)
+      }
+    }
+    for (const key of this.agentPromptLifecycleClaims.keys()) {
+      if (key.startsWith(`${ptyId}\u0000`)) {
+        this.agentPromptLifecycleClaims.delete(key)
+      }
+    }
   }
 
   synchronizePtyOutputSequenceFromProvider(
@@ -16130,10 +16164,9 @@ export class OrcaRuntimeService {
       pty.disconnectedAt = Date.now()
       pty.lastExitCode = exitCode
       pty.lastExitCause = exitCause
-      if (exitCode >= 0 || options?.hostExitConfirmed === true) {
-        // A real wait status from the owning host is the death certificate; the
-        // synthetic -1 we emit on a failed/unroutable stop is not.
-        this.forgetPtyLivenessVerdict(ptyId)
+      if (processDeathCertified) {
+        // Keep the owning-host death certificate addressable after disconnect.
+        this.rememberPtyLivenessVerdict(ptyId, { status: 'exited' })
       }
       // Why: the exited process's live frames say nothing about a replacement.
       // A same-id respawn makes the leaf writable again before any new title,
@@ -19050,11 +19083,6 @@ export class OrcaRuntimeService {
   }
 
   private rememberPtyLivenessVerdict(ptyId: string, verdict: PtyLivenessVerdict): void {
-    if (verdict.status === 'exited') {
-      // An earned death certificate ends the question; nothing left to remember.
-      this.ptyLivenessVerdictByPtyId.delete(ptyId)
-      return
-    }
     this.ptyLivenessVerdictByPtyId.delete(ptyId)
     this.ptyLivenessObservationSequence += 1
     this.ptyLivenessVerdictByPtyId.set(ptyId, {
@@ -19098,21 +19126,25 @@ export class OrcaRuntimeService {
       return null
     }
     let connectionId: string | null | undefined
+    let wslDistro: string | null | undefined
     let launchToken: string | null | undefined
     try {
       const ptyId = this.getTerminalAgentStatusPtyId(handle)
       const pty = this.ptysById.get(ptyId)
       connectionId = pty?.connectionId ?? null
+      wslDistro = pty?.wslDistro ?? this.wslDistroByPtyId.get(ptyId)
       launchToken = pty?.launchToken ?? null
     } catch {
       // Exact worker validation rejects this in production; test/legacy providers may not expose PTY metadata.
       connectionId = undefined
+      wslDistro = undefined
       launchToken = undefined
     }
     return selectExactWorkerProviderSession({
       paneKey,
       processIncarnation,
       connectionId,
+      wslDistro,
       launchToken,
       observedAfter,
       statuses: this.getAgentStatusSnapshotFn?.() ?? []
@@ -19446,6 +19478,10 @@ export class OrcaRuntimeService {
       beforeWrite?: (ptyId: string) => void | Promise<void>
       suffixFailureError?: string
       signal?: AbortSignal
+      acceptQueued?: boolean
+      observationTimeoutMs?: number
+      requestId?: string
+      onInputAccepted?: (send: RuntimeTerminalSend) => void
     } = {}
   ): Promise<RuntimeTerminalSend> {
     const payload = buildAgentPromptPasteBytes(prompt)
@@ -19456,7 +19492,7 @@ export class OrcaRuntimeService {
       }
       await assertTerminalInputWithinLimitWithYield(payload)
       const generation = this.getPtyLifecycleGeneration(pty.pty.ptyId)
-      const submits = await this.serializeAgentPromptSubmission(
+      const delivery = await this.serializeAgentPromptSubmission(
         pty.pty.ptyId,
         generation,
         async () => {
@@ -19471,8 +19507,13 @@ export class OrcaRuntimeService {
           )
         }
       )
-      const bytesWritten = Buffer.byteLength(payload, 'utf8') + submits
-      return { handle, accepted: true, bytesWritten }
+      const bytesWritten = Buffer.byteLength(payload, 'utf8') + delivery.submits
+      return {
+        handle,
+        accepted: true,
+        bytesWritten,
+        ...(delivery.prompt ? { prompt: delivery.prompt } : {})
+      }
     }
 
     const { leaf } = this.getLiveLeafForHandle(handle)
@@ -19486,13 +19527,93 @@ export class OrcaRuntimeService {
       throw new Error('terminal_not_writable')
     }
     const generation = this.getPtyLifecycleGeneration(leaf.ptyId)
-    const submits = await this.serializeAgentPromptSubmission(leaf.ptyId, generation, async () => {
+    const delivery = await this.serializeAgentPromptSubmission(leaf.ptyId, generation, async () => {
       this.assertLiveTerminalHandleTargetsPty(handle, leaf.ptyId!)
       this.assertAgentPromptGeneration(leaf.ptyId!, generation)
       return await this.writeTerminalAgentPrompt(handle, leaf.ptyId!, generation, payload, options)
     })
-    const bytesWritten = Buffer.byteLength(payload, 'utf8') + submits
-    return { handle, accepted: true, bytesWritten }
+    const bytesWritten = Buffer.byteLength(payload, 'utf8') + delivery.submits
+    return {
+      handle,
+      accepted: true,
+      bytesWritten,
+      ...(delivery.prompt ? { prompt: delivery.prompt } : {})
+    }
+  }
+
+  getTerminalPromptRequestBinding(handle: string): {
+    ptyId: string
+    processIncarnation: string
+    generation: number
+  } {
+    const live = this.getLivePtyForHandle(handle)
+    const ptyId = live?.pty.ptyId ?? this.getLiveLeafForHandle(handle).leaf.ptyId
+    if (!ptyId) {
+      throw new Error('terminal_not_writable')
+    }
+    const generation = this.getPtyLifecycleGeneration(ptyId)
+    const incarnationId = live?.pty.incarnationId ?? this.ptysById.get(ptyId)?.incarnationId
+    return {
+      ptyId,
+      processIncarnation: incarnationId ?? `${ptyId}:${generation}`,
+      generation
+    }
+  }
+
+  async observeTerminalAgentPrompt(
+    handle: string,
+    prompt: RuntimeTerminalPromptDelivery,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<RuntimeTerminalPromptDelivery> {
+    const binding = this.getTerminalPromptRequestBinding(handle)
+    if (
+      binding.processIncarnation !== prompt.processIncarnation ||
+      binding.generation !== prompt.generation
+    ) {
+      return { ...prompt, observation: 'incarnation_replaced' }
+    }
+    const waitTextCache: AgentPromptWaitTextCache = {}
+    const baseline = this.getAgentPromptActivity(handle, binding.ptyId, waitTextCache)
+    try {
+      await verifyAgentPromptSubmission({
+        baseline: {
+          ...baseline,
+          workingSequence: prompt.baselineWorkingSequence,
+          ...(prompt.baselinePermissionSequence !== undefined
+            ? { permissionSequence: prompt.baselinePermissionSequence }
+            : {})
+        },
+        readActivity: () => this.getAgentPromptActivity(handle, binding.ptyId, waitTextCache),
+        acceptLifecycleChange: (current) =>
+          this.acceptAgentPromptLifecycleChange(
+            binding.ptyId,
+            binding.generation,
+            prompt.requestId,
+            prompt.baselineWorkingSequence,
+            current.workingSequence
+          ),
+        allowHookEvidence: false,
+        allowOutputEvidence: false,
+        signal,
+        timeoutMs
+      })
+      this.forgetAgentPromptRequest(binding.ptyId, binding.generation, prompt.requestId)
+      return {
+        ...prompt,
+        stages: ['input_accepted', 'submission_observed', 'turn_started'],
+        observation: 'supported'
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'agent_prompt_stalled') {
+        return prompt
+      }
+      if (error instanceof Error && error.message === 'agent_prompt_blocked') {
+        this.forgetAgentPromptRequest(binding.ptyId, binding.generation, prompt.requestId)
+        return { ...prompt, observation: 'permission' }
+      }
+      throw error
+    }
   }
 
   async getTerminalAgentStatus(handle: string): Promise<RuntimeTerminalAgentStatus> {
@@ -20205,8 +20326,12 @@ export class OrcaRuntimeService {
       beforeWrite?: (ptyId: string) => void | Promise<void>
       suffixFailureError?: string
       signal?: AbortSignal
+      acceptQueued?: boolean
+      observationTimeoutMs?: number
+      requestId?: string
+      onInputAccepted?: (send: RuntimeTerminalSend) => void
     } = {}
-  ): Promise<number> {
+  ): Promise<{ submits: number; prompt?: RuntimeTerminalPromptDelivery }> {
     assertAgentPromptRequestActive(options.signal)
     this.assertAgentPromptGeneration(ptyId, generation)
     const permissionBaseline = this.getAgentPromptActivity(handle, ptyId)
@@ -20290,13 +20415,88 @@ export class OrcaRuntimeService {
     if (!suffixWrote) {
       throw new Error(options.suffixFailureError ?? 'terminal_not_writable')
     }
-    await verifyAgentPromptSubmission({
-      baseline,
-      readActivity: () => this.getAgentPromptActivity(handle, ptyId, waitTextCache),
-      timeoutMs: resolveAgentPromptEffectTimeoutMs(this.getPtyAgent(ptyId)),
-      signal: options.signal
-    })
-    return 1
+    const effectTimeoutMs = resolveAgentPromptEffectTimeoutMs(this.getPtyAgent(ptyId))
+    if (!options.acceptQueued || !options.requestId) {
+      await verifyAgentPromptSubmission({
+        baseline,
+        readActivity: () => this.getAgentPromptActivity(handle, ptyId, waitTextCache),
+        timeoutMs: effectTimeoutMs,
+        signal: options.signal
+      })
+      return { submits: 1 }
+    }
+    const binding = this.getTerminalPromptRequestBinding(handle)
+    const foregroundAgent = this.ptysById.get(ptyId)?.foregroundAgent
+    const launchAgent = this.ptysById.get(ptyId)?.launchAgent
+    const settlementAgent = isTerminalSendSettlementAgent(foregroundAgent)
+      ? foregroundAgent
+      : isTerminalSendSettlementAgent(launchAgent)
+        ? launchAgent
+        : null
+    const inputAccepted: RuntimeTerminalPromptDelivery = {
+      requestId: options.requestId,
+      stages:
+        baseline.status === 'working'
+          ? ['input_accepted', 'queued_pending_turn']
+          : ['input_accepted'],
+      provider: settlementAgent ?? 'unsupported',
+      observation: settlementAgent ? 'supported' : 'unsupported',
+      processIncarnation: binding.processIncarnation,
+      generation,
+      baselineWorkingSequence: baseline.workingSequence,
+      baselinePermissionSequence: baseline.permissionSequence
+    }
+    const checkpoint: RuntimeTerminalSend = {
+      handle,
+      accepted: true,
+      bytesWritten: Buffer.byteLength(pastePayload, 'utf8') + 1,
+      prompt: inputAccepted
+    }
+    options.onInputAccepted?.(checkpoint)
+    // Providers without a lifecycle verifier still get an honest accepted
+    // receipt; they must not fail a Dispatch merely because Orca cannot prove
+    // submission through hooks.
+    if (!settlementAgent) {
+      return { submits: 1, prompt: inputAccepted }
+    }
+    this.registerAgentPromptRequest(ptyId, generation, options.requestId, baseline.workingSequence)
+    try {
+      await verifyAgentPromptSubmission({
+        baseline,
+        readActivity: () => this.getAgentPromptActivity(handle, ptyId, waitTextCache),
+        acceptLifecycleChange: (current) =>
+          this.acceptAgentPromptLifecycleChange(
+            ptyId,
+            generation,
+            options.requestId!,
+            baseline.workingSequence,
+            current.workingSequence
+          ),
+        allowOutputEvidence: false,
+        signal: options.signal,
+        timeoutMs: options.observationTimeoutMs ?? effectTimeoutMs
+      })
+      this.forgetAgentPromptRequest(ptyId, generation, options.requestId)
+      return {
+        submits: 1,
+        prompt: {
+          ...inputAccepted,
+          stages: ['input_accepted', 'submission_observed', 'turn_started']
+        }
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'agent_prompt_stalled') {
+        return { submits: 1, prompt: inputAccepted }
+      }
+      if (error instanceof Error && error.message === 'agent_prompt_blocked') {
+        this.forgetAgentPromptRequest(ptyId, generation, options.requestId)
+        return {
+          submits: 1,
+          prompt: { ...inputAccepted, observation: 'permission' }
+        }
+      }
+      throw error
+    }
   }
 
   private async serializeAgentPromptSubmission<T>(
@@ -20319,6 +20519,94 @@ export class OrcaRuntimeService {
         this.agentPromptSubmissionTailByPtyId.delete(queueKey)
       }
     }
+  }
+
+  private registerAgentPromptRequest(
+    ptyId: string,
+    generation: number,
+    requestId: string,
+    baselineWorkingSequence: number
+  ): void {
+    const requestKey = this.agentPromptRequestKey(ptyId, generation, requestId)
+    this.agentPromptRequestBaselines.delete(requestKey)
+    this.agentPromptRequestBaselines.set(requestKey, {
+      ptyId,
+      generation,
+      baselineWorkingSequence
+    })
+    const prefix = `${ptyId}\u0000${generation}\u0000`
+    const matchingKeys = [...this.agentPromptRequestBaselines.keys()].filter((key) =>
+      key.startsWith(prefix)
+    )
+    for (const staleKey of matchingKeys.slice(0, -AGENT_PROMPT_CORRELATION_LIMIT_PER_PTY)) {
+      this.agentPromptRequestBaselines.delete(staleKey)
+    }
+  }
+
+  private forgetAgentPromptRequest(ptyId: string, generation: number, requestId: string): void {
+    this.agentPromptRequestBaselines.delete(
+      this.agentPromptRequestKey(ptyId, generation, requestId)
+    )
+  }
+
+  private acceptAgentPromptLifecycleChange(
+    ptyId: string,
+    generation: number,
+    requestId: string,
+    baselineWorkingSequence: number,
+    workingSequence: number
+  ): boolean {
+    if (workingSequence <= baselineWorkingSequence) {
+      return false
+    }
+    // A receipt restored after a runtime restart has no in-memory registration;
+    // leave it queued rather than attributing an unrelated turn to it.
+    const requestKey = this.agentPromptRequestKey(ptyId, generation, requestId)
+    const request = this.agentPromptRequestBaselines.get(requestKey)
+    if (
+      !request ||
+      request.ptyId !== ptyId ||
+      request.generation !== generation ||
+      request.baselineWorkingSequence !== baselineWorkingSequence
+    ) {
+      return false
+    }
+    for (const [candidateKey, candidate] of this.agentPromptRequestBaselines) {
+      if (
+        candidate.ptyId === ptyId &&
+        candidate.generation === generation &&
+        candidate.baselineWorkingSequence < workingSequence
+      ) {
+        if (candidateKey !== requestKey) {
+          return false
+        }
+        break
+      }
+    }
+    const claimKey = `${ptyId}\u0000${generation}\u0000${workingSequence}`
+    const owner = this.agentPromptLifecycleClaims.get(claimKey)
+    if (owner && owner !== requestId) {
+      return false
+    }
+    if (!owner) {
+      this.agentPromptLifecycleClaims.set(claimKey, requestId)
+    }
+    this.agentPromptRequestBaselines.delete(requestKey)
+    const claimPrefix = `${ptyId}\u0000${generation}\u0000`
+    for (const key of this.agentPromptLifecycleClaims.keys()) {
+      if (!key.startsWith(claimPrefix)) {
+        continue
+      }
+      const sequence = Number(key.slice(claimPrefix.length))
+      if (Number.isFinite(sequence) && sequence < workingSequence) {
+        this.agentPromptLifecycleClaims.delete(key)
+      }
+    }
+    return true
+  }
+
+  private agentPromptRequestKey(ptyId: string, generation: number, requestId: string): string {
+    return `${ptyId}\u0000${generation}\u0000${requestId}`
   }
 
   private getAgentPromptActivity(
@@ -33769,7 +34057,7 @@ export class OrcaRuntimeService {
         // clears `connected` for every one of its PTYs at once. Only `false` here
         // is an observed absence; `null` means no provider could be asked.
         if (observed === false) {
-          this.forgetPtyLivenessVerdict(pty.ptyId)
+          this.rememberPtyLivenessVerdict(pty.ptyId, { status: 'exited' })
         } else if (observed === null) {
           this.markPtyLivenessUnverifiable(pty.ptyId, NO_OBSERVING_PROVIDER_REASON)
         }
@@ -33874,6 +34162,7 @@ export class OrcaRuntimeService {
       } else if (pty && !this.leafExistsForPty(ptyId)) {
         pty.connected = false
         pty.disconnectedAt ??= Date.now()
+        this.rememberPtyLivenessVerdict(ptyId, { status: 'exited' })
       }
     }
     this.pruneDisconnectedPtyRecords()
@@ -35440,6 +35729,11 @@ export class OrcaRuntimeService {
     return this.getTerminalHandleForPaneKey(paneKey) ?? undefined
   }
 
+  /** Push-fed hook rows for local read-only fleet projection; callers must redact payload text. */
+  getOrchestrationFleetAgentStatusSnapshot(): readonly AgentStatusIpcPayload[] {
+    return this.getAgentStatusSnapshotFn?.() ?? []
+  }
+
   getAgentStatusLaunchConfigForPaneKey(
     paneKey: string,
     args?: { launchToken?: string }
@@ -35470,6 +35764,10 @@ export class OrcaRuntimeService {
       return undefined
     }
     const contexts: Record<string, AgentStatusOrchestrationContext> = {}
+    const statusesByPaneKey = new Map(
+      (this.getAgentStatusSnapshotFn?.() ?? []).map((status) => [status.paneKey, status])
+    )
+    const batchAttention = typeof db.getWorkerAttentionFactsForDispatches === 'function'
     const queriedHandles = new Set<string>()
     for (const leaf of this.leaves.values()) {
       if (!leaf.ptyId) {
@@ -35477,9 +35775,15 @@ export class OrcaRuntimeService {
       }
       const handle = this.issueHandle(leaf)
       queriedHandles.add(handle)
-      const context = this.getAgentStatusOrchestrationContextForHandle(handle, db)
+      const paneKey = this.makeRuntimePaneKey(leaf)
+      const context = this.getAgentStatusOrchestrationContextForHandle(
+        handle,
+        db,
+        statusesByPaneKey.get(paneKey),
+        batchAttention
+      )
       if (context) {
-        contexts[this.makeRuntimePaneKey(leaf)] = context
+        contexts[paneKey] = context
       }
     }
     for (const pty of this.ptysById.values()) {
@@ -35491,17 +35795,49 @@ export class OrcaRuntimeService {
         continue
       }
       queriedHandles.add(handle)
-      const context = this.getAgentStatusOrchestrationContextForHandle(handle, db)
+      const context = this.getAgentStatusOrchestrationContextForHandle(
+        handle,
+        db,
+        statusesByPaneKey.get(pty.paneKey),
+        batchAttention
+      )
       if (context) {
         contexts[pty.paneKey] = context
       }
     }
-    return Object.keys(contexts).length > 0 ? contexts : undefined
+    const entries = Object.entries(contexts)
+    if (entries.length === 0) {
+      return undefined
+    }
+    if (batchAttention) {
+      const now = Date.now()
+      const factsByDispatch = db.getWorkerAttentionFactsForDispatches(
+        entries.map(([, context]) => context.dispatchId),
+        now
+      )
+      for (const [paneKey, context] of entries) {
+        const facts = factsByDispatch.get(context.dispatchId)
+        if (facts) {
+          contexts[paneKey] = {
+            ...context,
+            attention: projectWorkerAttentionContext({
+              facts,
+              isRoot: facts.isRoot,
+              status: statusesByPaneKey.get(paneKey),
+              now
+            })
+          }
+        }
+      }
+    }
+    return contexts
   }
 
   private getAgentStatusOrchestrationContextForHandle(
     handle: string,
-    db = this.getOrchestrationDbIfAvailable()
+    db = this.getOrchestrationDbIfAvailable(),
+    status?: AgentStatusIpcPayload,
+    deferAttention = false
   ): AgentStatusOrchestrationContext | undefined {
     // Why: active dispatch is authoritative for reused terminals; settled context stale-groups later work once its row is gone.
     const dispatch =
@@ -35584,6 +35920,10 @@ export class OrcaRuntimeService {
     const parentPaneKey = parentTerminalHandle
       ? this.getPaneKeyForTerminalHandle(parentTerminalHandle)
       : undefined
+    const attention =
+      !deferAttention && db && typeof db.getWorkerAttentionFacts === 'function'
+        ? buildWorkerAttentionContext({ db, dispatch, task, status })
+        : undefined
 
     return {
       taskId: dispatch.task_id,
@@ -35594,7 +35934,8 @@ export class OrcaRuntimeService {
       ...(parentTerminalHandle ? { parentTerminalHandle } : {}),
       ...(parentPaneKey ? { parentPaneKey } : {}),
       ...(coordinatorHandle ? { coordinatorHandle } : {}),
-      ...(orchestrationRunId ? { orchestrationRunId } : {})
+      ...(orchestrationRunId ? { orchestrationRunId } : {}),
+      ...(attention ? { attention } : {})
     }
   }
 
@@ -35948,6 +36289,42 @@ export class OrcaRuntimeService {
     } catch {
       return false
     }
+  }
+
+  private resolveOrchestrationPointerSubmitTarget(
+    stagedLeaf: OrchestrationMailboxLeaf,
+    ptyId: string
+  ): OrchestrationMailboxPointerSubmitTarget | null {
+    const leafKey = this.getLeafKey(stagedLeaf.tabId, stagedLeaf.leafId)
+    const currentLeaf = this.leaves.get(leafKey)
+    const parked = currentLeaf === undefined
+    const terminalHandle = parked
+      ? this.handleByPtyId.get(ptyId)
+      : this.handleByLeafKey.get(leafKey)
+    if (!terminalHandle) {
+      return null
+    }
+    const pty = this.ptysById.get(ptyId)
+    const leaf = parked
+      ? pty?.connected &&
+        pty.tabId === stagedLeaf.tabId &&
+        pty.paneKey === makePaneKey(stagedLeaf.tabId, stagedLeaf.leafId)
+        ? {
+            ...stagedLeaf,
+            writable: true,
+            lastAgentStatus: pty.lastAgentStatus,
+            lastAgentStatusObservedLive: pty.lastAgentStatusObservedLive,
+            lastOscTitle: pty.lastOscTitle
+          }
+        : null
+      : currentLeaf.ptyId === ptyId
+        ? currentLeaf
+        : null
+    if (!leaf) {
+      return null
+    }
+    const processIncarnation = this.getTerminalProcessIncarnation(terminalHandle)
+    return processIncarnation ? { leaf, terminalHandle, processIncarnation } : null
   }
 
   private retireOrchestrationMailboxDeliveryForPty(ptyId: string): void {

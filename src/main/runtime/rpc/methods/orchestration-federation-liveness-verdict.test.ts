@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { getDefaultWorkspaceSession } from '../../../../shared/constants'
 import { ORCHESTRATION_CONTRACT_VERSION } from '../../../../shared/protocol-version'
 import { OrcaRuntimeService } from '../../orca-runtime'
 import { OrchestrationDb } from '../../orchestration/db'
@@ -14,6 +15,31 @@ const HANDLE = 'term_remote_worker'
 const PANE_KEY = 'tab_remote:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const INCARNATION = 'runtime:pty:7'
 const SSH_PROVIDER_GONE = 'its SSH provider is no longer registered'
+const REAL_PTY_ID = 'pty-federation-liveness'
+const REAL_WORKTREE_ID = 'repo-federation::/tmp/federation-liveness'
+
+function realRuntimeStore() {
+  return {
+    getWorkspaceSession: vi.fn(() => getDefaultWorkspaceSession()),
+    setWorkspaceSession: vi.fn(),
+    getWorkspaceSessionHostIds: vi.fn(() => ['local']),
+    getRepos: vi.fn(() => [
+      {
+        id: 'repo-federation',
+        path: '/tmp/federation-liveness',
+        displayName: 'federation-liveness',
+        badgeColor: '#000000',
+        addedAt: 0
+      }
+    ]),
+    getAllWorktreeMeta: vi.fn(() => ({})),
+    getWorktreeMeta: vi.fn(() => undefined),
+    setWorktreeMeta: vi.fn(),
+    removeWorktreeMeta: vi.fn(),
+    getSettings: vi.fn(() => ({ workspaceDir: '/tmp/workspaces' })),
+    getProjects: vi.fn(() => [])
+  }
+}
 
 describe('federation host liveness verdicts', () => {
   let db: OrchestrationDb
@@ -69,6 +95,57 @@ describe('federation host liveness verdicts', () => {
     } as never)
   }
 
+  async function createRealHost(connectionId: string | null = null) {
+    const hostDb = new OrchestrationDb(':memory:')
+    const hostRuntime = new OrcaRuntimeService(realRuntimeStore() as never)
+    hostRuntime.setOrchestrationDb(hostDb)
+    hostRuntime.attachWindow(1)
+    hostRuntime.syncWindowGraph(1, { tabs: [], leaves: [] })
+    hostRuntime.registerPty(REAL_PTY_ID, REAL_WORKTREE_ID, connectionId, {
+      tabId: 'tab_federation_liveness',
+      leafId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      incarnationId: 'incarnation-real'
+    })
+    const terminal = (await hostRuntime.listTerminals(`id:${REAL_WORKTREE_ID}`)).terminals[0]
+    if (!terminal) {
+      throw new Error('Expected the real runtime PTY to be listed')
+    }
+    hostDb.createRemoteDispatchAttachment({
+      dispatchId: DISPATCH_ID,
+      taskId: 'task_remote',
+      homePeerFingerprint: HOME_FINGERPRINT,
+      protocolVersion: ORCHESTRATION_CONTRACT_VERSION,
+      runtimeEpoch: hostRuntime.getRuntimeId(),
+      mutationReceipt: {
+        callerFingerprint: HOME_FINGERPRINT,
+        requestId: 'rpc_real_attach',
+        method: 'orchestration.federationStart',
+        payloadHash: 'real-hash'
+      }
+    })
+    hostDb.prepareRemoteAttachmentAuthority({
+      dispatchId: DISPATCH_ID,
+      paneKey: hostRuntime.getTerminalPaneKey(terminal.handle)!,
+      processIncarnation: hostRuntime.getTerminalProcessIncarnation(terminal.handle)!,
+      worktreeId: REAL_WORKTREE_ID,
+      terminalHandle: terminal.handle,
+      setupState: 'not_applicable',
+      effects: [{ kind: 'terminal', action: 'created', id: terminal.handle }]
+    })
+    hostDb.markRemoteAttachmentReady(DISPATCH_ID)
+    const callHost = async (name: string, params: Record<string, unknown>) => {
+      const method = ORCHESTRATION_METHODS.find((candidate) => candidate.name === name)
+      if (!method) {
+        throw new Error(`Method not found: ${name}`)
+      }
+      return method.handler(method.params!.parse(params), {
+        runtime: hostRuntime,
+        authenticatedCallerFingerprint: HOME_FINGERPRINT
+      } as never)
+    }
+    return { hostDb, hostRuntime, terminal, callHost }
+  }
+
   it('reports lost contact as unverifiable rather than an observed exit', async () => {
     vi.spyOn(runtime, 'getTerminalLivenessVerdict').mockReturnValue({
       status: 'unverifiable',
@@ -100,9 +177,71 @@ describe('federation host liveness verdicts', () => {
   })
 
   it('still reports a locally observed exit as exited', async () => {
+    vi.spyOn(runtime, 'getTerminalLivenessVerdict').mockReturnValue({ status: 'exited' })
     await expect(
       call('orchestration.federationShow', { dispatchId: DISPATCH_ID })
     ).resolves.toMatchObject({ observation: { status: 'exited', exactWorker: true } })
+  })
+
+  it('publishes a real owning-host natural exit through show, fleet, and release', async () => {
+    const host = await createRealHost()
+    try {
+      host.hostRuntime.onPtyExit(REAL_PTY_ID, 0, 'incarnation-real', {
+        hostExitConfirmed: true
+      })
+      const closeTerminal = vi.spyOn(host.hostRuntime, 'closeTerminal')
+
+      await expect(
+        host.callHost('orchestration.federationShow', { dispatchId: DISPATCH_ID })
+      ).resolves.toMatchObject({ observation: { status: 'exited', exactWorker: true } })
+      await expect(
+        host.callHost('orchestration.federationFleetSnapshot', { dispatchIds: [DISPATCH_ID] })
+      ).resolves.toMatchObject({
+        items: [{ dispatchId: DISPATCH_ID, observation: { status: 'exited' } }]
+      })
+      await expect(
+        host.callHost('orchestration.federationRelease', { dispatchId: DISPATCH_ID })
+      ).resolves.toMatchObject({
+        state: 'released',
+        processAction: 'closed_exited_terminal',
+        archive: { source: 'terminal', status: 'empty' }
+      })
+      expect(host.hostDb.getWorkerTerminalArchive(DISPATCH_ID)).toBeDefined()
+      expect(closeTerminal).not.toHaveBeenCalled()
+    } finally {
+      host.hostDb.close()
+    }
+  })
+
+  it('keeps real SSH contact loss unverifiable through federation show', async () => {
+    const host = await createRealHost('ssh-real-host')
+    try {
+      host.hostRuntime.onPtyExit(REAL_PTY_ID, -1, 'incarnation-real')
+
+      await expect(
+        host.callHost('orchestration.federationShow', { dispatchId: DISPATCH_ID })
+      ).resolves.toMatchObject({
+        observation: { status: 'unverifiable', exactWorker: true }
+      })
+    } finally {
+      host.hostDb.close()
+    }
+  })
+
+  it('keeps an old peer without a liveness verdict unverifiable', async () => {
+    // Legacy hosts can return an exited-looking terminal summary but have no
+    // verdict API; relay/contact state is not proof that the process exited.
+    Object.defineProperty(runtime, 'getTerminalLivenessVerdict', { value: undefined })
+
+    await expect(
+      call('orchestration.federationShow', { dispatchId: DISPATCH_ID })
+    ).resolves.toMatchObject({
+      observation: {
+        status: 'unverifiable',
+        exactWorker: true,
+        reason: 'missing_liveness_verdict'
+      }
+    })
   })
 
   it('still serves output for a terminal we merely lost stop-contact with', async () => {

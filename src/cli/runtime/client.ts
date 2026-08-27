@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { CliStatusResult, RuntimeStatus } from '../../shared/runtime-types'
 import type { RuntimeOrchestrationEnvelope } from '../../shared/runtime-rpc-envelope'
 import {
+  isDurableMutation,
   isOrchestrationMutation,
   orchestrationMigrationData
 } from '../../shared/orchestration-rpc-contract'
@@ -31,20 +32,9 @@ import {
   resolveOrchestrationCliExecutable
 } from './orchestration-recovery-command'
 
-// Why: for long-poll methods the caller's method-level
-// `params.timeoutMs` is the inner waiter budget; we extend the client-side
-// socket timeout to `timeoutMs + GRACE_MS` so the client's own idle timer
-// never fires before the server-side waiter has had a chance to resolve and
-// emit its terminal frame. The 10 s grace absorbs round-trip + one final
-// keepalive window. See design doc §3.1.
 const LONG_POLL_CLIENT_GRACE_MS = 10_000
 
-// Why: ws + tweetnacl + the remote-runtime frame stack only matter once a
-// request actually goes over a pairing offer, which local CLI calls never do.
-// Both call sites already await this, so deferring the load changes no ordering.
-async function loadWebSocketTransport() {
-  return await import('./websocket-transport.js')
-}
+const loadWebSocketTransport = async () => await import('./websocket-transport.js')
 
 export class RuntimeClient {
   private readonly userDataPath: string
@@ -90,15 +80,18 @@ export class RuntimeClient {
   ): Promise<RuntimeRpcSuccess<TResult>> {
     const effectiveTimeoutMs = options?.timeoutMs ?? this.resolveMethodTimeoutMs(method, params)
     const orchestrationMutation = isOrchestrationMutation(method, params)
+    const durableMutation = isDurableMutation(method, params)
     if (orchestrationMutation) {
       await this.ensureOrchestrationContractCompatible(effectiveTimeoutMs)
     }
-    const orchestrationRequestId = orchestrationMutation
+    const orchestrationRequestId = durableMutation
       ? (options?.orchestrationRequestId ?? randomUUID())
       : undefined
-    const originalCommand = orchestrationMutation
+    const originalCommand = durableMutation
       ? buildOrchestrationRecoveryCommand(method, params, this.cliExecutable, this.originalArgs)
       : undefined
+    const recover = (error: unknown) =>
+      attachDurableMutationRecovery(error, orchestrationRequestId, originalCommand, method)
     const compatibilityEnvelope = method.startsWith('orchestration.')
       ? {
           ...this.orchestrationCompatibility,
@@ -127,14 +120,10 @@ export class RuntimeClient {
           envelope
         })
       } catch (error) {
-        throw attachMutationRecovery(error, orchestrationRequestId, originalCommand)
+        throw recover(error)
       }
       if (response.ok === false) {
-        throw attachMutationRecovery(
-          new RuntimeRpcFailureError(response),
-          orchestrationRequestId,
-          originalCommand
-        )
+        throw recover(new RuntimeRpcFailureError(response))
       }
       if (this.environmentSelector) {
         markEnvironmentUsed(this.userDataPath, this.environmentSelector, {
@@ -148,14 +137,10 @@ export class RuntimeClient {
     try {
       response = await sendRequest<TResult>(metadata, method, params, effectiveTimeoutMs, envelope)
     } catch (error) {
-      throw attachMutationRecovery(error, orchestrationRequestId, originalCommand)
+      throw recover(error)
     }
     if (response.ok === false) {
-      throw attachMutationRecovery(
-        new RuntimeRpcFailureError(response),
-        orchestrationRequestId,
-        originalCommand
-      )
+      throw recover(new RuntimeRpcFailureError(response))
     }
     return response
   }
@@ -281,6 +266,30 @@ export class RuntimeClient {
   }
 }
 
+function attachDurableMutationRecovery(
+  error: unknown,
+  requestId: string | undefined,
+  originalCommand: string[] | undefined,
+  method: string
+): unknown {
+  if (method !== 'terminal.send' || !requestId || !(error instanceof RuntimeClientError)) {
+    return attachMutationRecovery(error, requestId, originalCommand)
+  }
+  const message = `${error.message} Terminal prompt request ID: ${requestId}. Re-issue the exact command with --retry-request ${requestId}; do not retry it without that ID.`
+  const data = {
+    ...(error.data && typeof error.data === 'object' ? error.data : {}),
+    orchestrationRequestId: requestId,
+    ...(originalCommand ? { originalCommand } : {})
+  }
+  if (error instanceof RuntimeRpcFailureError) {
+    return new RuntimeRpcFailureError({
+      ...error.response,
+      error: { ...error.response.error, message, data }
+    })
+  }
+  return new RuntimeClientError(error.code, message, data)
+}
+
 function throwDesktopActivationBlocked(): never {
   throw new RuntimeClientError(
     'desktop_activation_blocked',
@@ -315,6 +324,4 @@ function resolveRemotePairing(
   return pairing
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))

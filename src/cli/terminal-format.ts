@@ -181,7 +181,19 @@ function formatTerminalReadLimitedWarning(terminal: RuntimeTerminalRead): string
 }
 
 export function formatTerminalSend(result: { send: RuntimeTerminalSend }): string {
-  return `Sent ${result.send.bytesWritten} bytes to ${result.send.handle}.`
+  if (!result.send.accepted) {
+    const reason = result.send.refusedReason ? `: ${result.send.refusedReason}` : ''
+    return `Input refused by ${result.send.handle}${reason}.`
+  }
+  const prompt = result.send.prompt
+  if (!prompt) {
+    return `Sent ${result.send.bytesWritten} bytes to ${result.send.handle}.`
+  }
+  const warning =
+    prompt.provider === 'old-host'
+      ? '\nwarning: this host predates durable prompt receipts; do not retry an ambiguous send.'
+      : ''
+  return `Prompt ${prompt.requestId} on ${result.send.handle}: ${prompt.stages.join(' -> ')}.${warning}`
 }
 
 export function formatTerminalRename(result: { rename: RuntimeTerminalRename }): string {

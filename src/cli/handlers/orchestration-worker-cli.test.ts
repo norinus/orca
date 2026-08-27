@@ -8,6 +8,9 @@ vi.mock('../selectors', () => ({ getTerminalHandle: vi.fn() }))
 
 import { ORCHESTRATION_HANDLERS } from './orchestration'
 import { printResult } from '../format'
+import { BOOLEAN_FLAGS, parseArgs } from '../args'
+import { formatCommandHelp } from '../help'
+import { ORCHESTRATION_WORKER_COMMAND_SPECS } from '../specs/orchestration-worker-specs'
 import { ORCHESTRATION_WORKER_LAUNCH_PREFERENCES_RUNTIME_CAPABILITY } from '../../shared/protocol-version'
 
 describe('orchestration worker-start CLI contract', () => {
@@ -122,6 +125,23 @@ describe('orchestration worker-start CLI contract', () => {
         model: 'aws-bedrock-opus-5',
         effort: 'high'
       })
+    )
+  })
+
+  it('forwards --spec without a task for atomic creation', async () => {
+    callMock.mockResolvedValue({
+      result: { runId: 'run_1', taskId: 'task_new', dispatchId: 'ctx_1', state: 'ready' }
+    })
+    await invokeWorkerStart(
+      new Map<string, string | boolean>([
+        ['spec', 'Implement atomic start'],
+        ['agent', 'codex'],
+        ['from', 'term_coord']
+      ])
+    )
+    expect(callMock).toHaveBeenCalledWith(
+      'orchestration.workerStart',
+      expect.objectContaining({ task: undefined, spec: 'Implement atomic start' })
     )
   })
 
@@ -295,5 +315,113 @@ describe('orchestration worker-start CLI contract', () => {
       limit: undefined,
       source: 'transcript'
     })
+  })
+
+  it('formats a legacy worker-list response without projection or page fields', async () => {
+    callMock.mockResolvedValue({
+      result: {
+        workers: [
+          {
+            dispatchId: 'ctx_legacy',
+            taskId: 'task_legacy',
+            runId: 'run_legacy',
+            workerState: 'ready',
+            dispatchStatus: 'dispatched',
+            agentTerminalHandle: 'term_legacy',
+            terminalState: 'active',
+            resource: null
+          }
+        ],
+        counts: { active: 1 }
+      }
+    })
+
+    await ORCHESTRATION_HANDLERS['orchestration worker-list']({
+      flags: new Map(),
+      client: { call: callMock },
+      cwd: '/tmp/repo',
+      json: false
+    } as never)
+
+    const formatter = vi.mocked(printResult).mock.calls[0]?.[2] as
+      | ((result: { workers: unknown[]; counts: Record<string, number> }) => string)
+      | undefined
+    expect(
+      formatter?.({
+        workers: [
+          {
+            dispatchId: 'ctx_legacy',
+            taskId: 'task_legacy',
+            runId: 'run_legacy',
+            workerState: 'ready',
+            dispatchStatus: 'dispatched',
+            agentTerminalHandle: 'term_legacy',
+            terminalState: 'active',
+            resource: null
+          }
+        ],
+        counts: { active: 1 }
+      })
+    ).toContain('ctx_legacy task=task_legacy [ready] terminal=active')
+  })
+
+  it('parses, forwards, and documents the remote fleet opt-in', async () => {
+    const listSpec = ORCHESTRATION_WORKER_COMMAND_SPECS.find(
+      (spec) => spec.path.join(' ') === 'orchestration worker-list'
+    )
+    expect(BOOLEAN_FLAGS).toContain('include-remote')
+    expect(
+      parseArgs(['orchestration', 'worker-list', '--include-remote']).flags.get('include-remote')
+    ).toBe(true)
+    expect(listSpec?.allowedFlags).toContain('include-remote')
+    expect(formatCommandHelp(listSpec!)).toContain(
+      '--include-remote      Include connected-server worker observations'
+    )
+
+    callMock.mockResolvedValue({ result: { workers: [], counts: {} } })
+    await ORCHESTRATION_HANDLERS['orchestration worker-list']({
+      flags: new Map<string, string | boolean>([['include-remote', true]]),
+      client: { call: callMock },
+      cwd: '/tmp/repo',
+      json: true
+    } as never)
+    expect(callMock).toHaveBeenCalledWith(
+      'orchestration.workerList',
+      expect.objectContaining({ includeRemote: true })
+    )
+
+    callMock.mockClear()
+    await ORCHESTRATION_HANDLERS['orchestration worker-list']({
+      flags: new Map(),
+      client: { call: callMock },
+      cwd: '/tmp/repo',
+      json: true
+    } as never)
+    expect(callMock.mock.calls[0]?.[1]).not.toHaveProperty('includeRemote')
+  })
+
+  it('keeps cleanup and retention TTL controls off the public CLI surface', async () => {
+    const retainSpec = ORCHESTRATION_WORKER_COMMAND_SPECS.find(
+      (spec) => spec.path.join(' ') === 'orchestration worker-retain'
+    )
+    expect(
+      ORCHESTRATION_WORKER_COMMAND_SPECS.some(
+        (spec) => spec.path.join(' ') === 'orchestration worker-cleanup'
+      )
+    ).toBe(false)
+    expect(retainSpec?.allowedFlags).not.toContain('until')
+    expect(retainSpec?.allowedFlags).not.toContain('policy')
+    expect(ORCHESTRATION_HANDLERS['orchestration worker-cleanup']).toBeUndefined()
+
+    callMock.mockResolvedValue({
+      result: { dispatchId: 'ctx_1', state: 'retained', processAction: 'none' }
+    })
+    await ORCHESTRATION_HANDLERS['orchestration worker-retain']({
+      flags: new Map<string, string | boolean>([['dispatch', 'ctx_1']]),
+      client: { call: callMock },
+      cwd: '/tmp/repo',
+      json: true
+    } as never)
+    expect(callMock).toHaveBeenCalledWith('orchestration.workerRetain', { dispatch: 'ctx_1' })
   })
 })

@@ -123,7 +123,9 @@ export class RpcDispatcher {
           authenticatedCallerFingerprint:
             mutation?.identity.callerFingerprint ?? authenticatedCallerFingerprint,
           recordMutationReceipt: mutation?.recordReceipt,
+          markMutationEffectPossible: mutation?.markEffectPossible,
           orchestrationMutation: mutation?.identity,
+          replayedMutationReceipt: mutation?.replayedReceipt,
           legacyCoordinatorRunId,
           legacyCoordinatorAuthority: legacyCoordinator?.authority,
           revalidateLegacyCoordinator: legacyCoordinator?.revalidate,
@@ -237,7 +239,9 @@ export class RpcDispatcher {
             authenticatedCallerFingerprint:
               mutation?.identity.callerFingerprint ?? authenticatedCallerFingerprint,
             recordMutationReceipt: mutation?.recordReceipt,
+            markMutationEffectPossible: mutation?.markEffectPossible,
             orchestrationMutation: mutation?.identity,
+            replayedMutationReceipt: mutation?.replayedReceipt,
             pairing: options?.pairing,
             sendBinary: options?.sendBinary,
             registerBinaryStreamHandler: options?.registerBinaryStreamHandler,

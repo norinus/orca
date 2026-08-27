@@ -443,6 +443,31 @@ describe('agent prompt submission runtime', () => {
     expect(writes.filter((data) => data === '\r')).toHaveLength(1)
   })
 
+  it('keeps a queued receipt pending when only the existing turn emits output', async () => {
+    vi.useFakeTimers()
+    const { runtime, handle } = await createAgentPromptSubmissionRuntime((runtime, data) => {
+      if (data === '\r') {
+        runtime.onPtyData('pty-prompt', 'output from the existing turn', Date.now())
+      }
+    }, 'codex')
+    runtime.onPtyData(
+      'pty-prompt',
+      '\x1b]9999;{"state":"working","agentType":"aider"}\x07',
+      Date.now()
+    )
+
+    const submission = runtime.sendTerminalAgentPrompt(handle, 'review this', {
+      acceptQueued: true,
+      requestId: 'queued-output-only',
+      observationTimeoutMs: 0
+    })
+    await vi.runAllTimersAsync()
+
+    await expect(submission).resolves.toMatchObject({
+      prompt: { stages: ['input_accepted', 'queued_pending_turn'] }
+    })
+  })
+
   // Why: hook rows reach the runtime through this provider, which has no window and no OSC title —
   // the same path a headless `orca serve` host and a minimized desktop window take.
   async function createHookOnlyPromptRuntime(hook: {
@@ -677,6 +702,40 @@ describe('agent prompt submission runtime', () => {
     expect(secondPaste).toBeGreaterThan(firstEnter)
     expect(secondEnter).toBeGreaterThan(secondPaste)
     expect(enterCount).toBe(2)
+  })
+
+  it('reserves a lifecycle transition for only one queued prompt receipt', async () => {
+    vi.useFakeTimers()
+    const { runtime, handle } = await createAgentPromptSubmissionRuntime(() => undefined, 'codex')
+    runtime.onPtyData('pty-prompt', '\x1b]0;Codex working\x07', Date.now())
+
+    const firstPromise = runtime.sendTerminalAgentPrompt(handle, 'first prompt', {
+      acceptQueued: true,
+      requestId: 'queued-first',
+      observationTimeoutMs: 0
+    })
+    await vi.runAllTimersAsync()
+    const first = await firstPromise
+    const secondPromise = runtime.sendTerminalAgentPrompt(handle, 'second prompt', {
+      acceptQueued: true,
+      requestId: 'queued-second',
+      observationTimeoutMs: 0
+    })
+    await vi.runAllTimersAsync()
+    const second = await secondPromise
+
+    runtime.onPtyData('pty-prompt', '\x1b]0;Codex idle\x07\x1b]0;Codex working\x07', Date.now())
+    const firstObserved = runtime.observeTerminalAgentPrompt(handle, first.prompt!, 1_000)
+    await vi.runAllTimersAsync()
+    const secondObserved = runtime.observeTerminalAgentPrompt(handle, second.prompt!, 1_000)
+    await vi.runAllTimersAsync()
+
+    await expect(firstObserved).resolves.toMatchObject({
+      stages: ['input_accepted', 'submission_observed', 'turn_started']
+    })
+    await expect(secondObserved).resolves.toMatchObject({
+      stages: ['input_accepted', 'queued_pending_turn']
+    })
   })
 
   it('does not queue a replacement generation behind an obsolete submission', async () => {

@@ -1,7 +1,9 @@
 import type {
   OrchestrationWorkerReadResult,
-  OrchestrationWorkerReadSource
+  OrchestrationWorkerReadSource,
+  OrchestrationWorkerReadFallbackReason
 } from '../../../../shared/orchestration-worker-output'
+import type { PtyLivenessVerdict } from '../../../../shared/pty-liveness-verdict'
 import type { OrchestrationDb } from '../../orchestration/db'
 import { OrchestrationError } from '../../orchestration/orchestration-error'
 import type {
@@ -30,10 +32,12 @@ export async function readArchivedWorkerOutput(args: {
   db: OrchestrationDb
   dispatchId: string
   workerState: string
-  resource: WorkerTerminalResourceRow
+  resource: Pick<WorkerTerminalResourceRow, 'id' | 'terminal_handle' | 'release_state'>
   source?: OrchestrationWorkerReadSource
   cursor?: string | number
   limit?: number
+  /** Process evidence is separate from the fact that output was archived. */
+  liveness?: PtyLivenessVerdict['status']
 }): Promise<OrchestrationWorkerReadResult> {
   const archive = args.db.getWorkerTerminalArchive(args.dispatchId)
   if (!archive) {
@@ -83,6 +87,7 @@ function readFrozenTranscript(
   const start = Math.min(cursor?.position ?? 0, snapshot.messages.length)
   const end = Math.min(start + clampWorkerTranscriptLimit(args.limit), snapshot.messages.length)
   const nextCursor = encodeWorkerOutputCursor(args.dispatchId, 'transcript', sourceIdentity, end)
+  const status = archivedStatus(args)
   return {
     dispatchId: args.dispatchId,
     source: 'transcript',
@@ -95,8 +100,15 @@ function readFrozenTranscript(
       returnedMessageCount: end - start
     },
     cursor: nextCursor,
-    status: { worker: args.workerState, terminal: 'exited' },
+    status,
     fallbackReason: null,
+    sourceExact: true,
+    contentComplete: !snapshot.limited && end >= snapshot.messages.length,
+    ...(!snapshot.limited && end < snapshot.messages.length
+      ? { clipping: ['message_limit'] }
+      : snapshot.limited
+        ? { clipping: ['archive_message_limit'] }
+        : {}),
     warnings: [
       ...snapshot.warnings,
       ...(snapshot.limited
@@ -148,6 +160,7 @@ async function readLegacyPinnedTranscript(
     sourceIdentity,
     transcript.nextOffset
   )
+  const status = archivedStatus(args)
   return {
     dispatchId: args.dispatchId,
     source: 'transcript',
@@ -160,8 +173,11 @@ async function readLegacyPinnedTranscript(
       returnedMessageCount: transcript.messages.length
     },
     cursor: nextCursor,
-    status: { worker: args.workerState, terminal: 'exited' },
+    status,
     fallbackReason: null,
+    sourceExact: true,
+    contentComplete: !transcript.limited,
+    ...(transcript.limited ? { clipping: ['message_limit_or_scan_window'] } : {}),
     warnings: transcript.warnings,
     archived: true
   }
@@ -198,13 +214,14 @@ function readArchivedTerminalTail(
     end < content.lines.length
       ? encodeWorkerOutputCursor(args.dispatchId, 'terminal', sourceIdentity, end)
       : null
+  const status = archivedStatus(args)
   return {
     dispatchId: args.dispatchId,
     source: 'terminal',
     sourceIdentity,
     terminal: {
       handle: args.resource.terminal_handle,
-      status: 'exited',
+      status: status.terminal,
       tail,
       ...(!cursor && content.draft ? { draft: content.draft } : {}),
       truncated: content.truncated,
@@ -212,10 +229,30 @@ function readArchivedTerminalTail(
       returnedLineCount: tail.length
     },
     cursor: nextCursor,
-    status: { worker: args.workerState, terminal: 'exited' },
-    fallbackReason: null,
+    status,
+    fallbackReason:
+      (content.fallbackReason as OrchestrationWorkerReadFallbackReason | undefined) ?? null,
+    sourceExact: content.sourceExact ?? false,
+    contentComplete: content.contentComplete ?? false,
+    ...(content.clipping ? { clipping: content.clipping } : {}),
     warnings: content.warnings,
     archived: true
+  }
+}
+
+function archivedStatus(args: Parameters<typeof readArchivedWorkerOutput>[0]): {
+  worker: string
+  terminal: 'running' | 'exited' | 'unknown'
+  liveness: PtyLivenessVerdict['status']
+} {
+  // A durable release is host-confirmed only after the close settles. Unknown and
+  // in-flight releases retain their archive, but must not manufacture an exit.
+  const liveness =
+    args.liveness ?? (args.resource.release_state === 'released' ? 'exited' : 'unverifiable')
+  return {
+    worker: args.workerState,
+    terminal: liveness === 'live' ? 'running' : liveness === 'exited' ? 'exited' : 'unknown',
+    liveness
   }
 }
 

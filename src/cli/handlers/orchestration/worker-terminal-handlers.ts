@@ -1,6 +1,10 @@
 import type { CommandHandler } from '../../dispatch'
 import { printResult } from '../../format'
-import { getOptionalStringFlag, getRequiredStringFlag } from '../../flags'
+import {
+  getOptionalPositiveIntegerFlag,
+  getOptionalStringFlag,
+  getRequiredStringFlag
+} from '../../flags'
 import { RuntimeClientError } from '../../runtime-client'
 import { callOrchestrationMutation } from './mutation-request'
 import { formatWorkerRelease, type WorkerReleaseReceipt } from './worker-output'
@@ -101,26 +105,52 @@ export const ORCHESTRATION_WORKER_TERMINAL_HANDLERS: Record<string, CommandHandl
         agentTerminalHandle: string | null
         terminalState: string | null
         resource: unknown
+        projection?: {
+          provider: { id: string; model: string | null } | null
+          host: { id: string }
+          workspace: { id: string } | null
+          stage: { activity: string }
+          liveness: { verdict: string }
+          nextAction: { argv: string[] }
+          attention?: { categories: string[] }
+        }
       }[]
       counts: Record<string, number>
+      page?: { hasMore: boolean; nextCursor: string | null; total: number }
     }>('orchestration.workerList', {
       run: getOptionalStringFlag(flags, 'run'),
-      terminalState
+      terminalState,
+      ...(flags.has('include-remote') ? { includeRemote: true } : {}),
+      cursor: getOptionalStringFlag(flags, 'cursor'),
+      limit: getOptionalPositiveIntegerFlag(flags, 'limit')
     })
     printResult(result, json, (value) => {
       if (value.workers.length === 0) {
         return 'No workers found.'
       }
       const rows = value.workers
-        .map(
-          (worker) =>
-            `${worker.dispatchId} task=${worker.taskId} [${worker.workerState}] terminal=${worker.terminalState ?? 'none'}`
-        )
+        .map((worker) => {
+          const projection = worker.projection
+          const provider = projection?.provider
+            ? `${projection.provider.id}${projection.provider.model ? `/${projection.provider.model}` : ''}`
+            : 'unknown'
+          const workspace = projection?.workspace?.id ?? 'unknown'
+          const stage = projection?.stage.activity ?? worker.dispatchStatus
+          const liveness = projection?.liveness.verdict
+          const attention = projection?.attention?.categories.join(',') || 'none'
+          const details = projection
+            ? `/${stage}] attention=${attention} liveness=${liveness} provider=${provider} host=${projection.host.id} workspace=${workspace}`
+            : `]`
+          return `${worker.dispatchId} task=${worker.taskId} [${worker.workerState}${details} terminal=${worker.terminalState ?? 'none'}`
+        })
         .join('\n')
       const counts = Object.entries(value.counts)
         .map(([state, count]) => `${state}=${count}`)
         .join(' ')
-      return counts ? `${rows}\nTerminals: ${counts}` : rows
+      const pagination = value.page?.hasMore
+        ? `\nMore: --cursor ${value.page.nextCursor ?? ''}`
+        : ''
+      return `${counts ? `${rows}\nTerminals: ${counts}` : rows}${pagination}`
     })
   }
 }

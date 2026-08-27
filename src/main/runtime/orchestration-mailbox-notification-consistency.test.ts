@@ -484,10 +484,51 @@ describe('orchestration notification mailbox consistency', () => {
     await vi.advanceTimersByTimeAsync(500)
 
     expect(harness.write.mock.calls.filter(([, payload]) => payload === '\r')).toHaveLength(0)
-    expect(db.getMessageById(message.id)?.delivered_at).toEqual(expect.any(String))
+    expect(db.getMessageById(message.id)?.delivered_at).toBeNull()
     harness.runtime.onPtyData(PTY_ID, '\x1b]0;Codex done\x07', 4)
     await Promise.resolve()
+    expect(pointerCount(harness.write)).toBe(2)
+    db.close()
+  })
+
+  it('submits a staged pointer once when a live PTY is cold-parked before Enter', async () => {
+    vi.useFakeTimers()
+    const db = createDatabase('orca-mailbox-cold-park-submit-')
+    const harness = createRuntime(db)
+    const run = createBoundRun(db, 'Cold-park Run')
+    const message = insertDirectRunMessage(db, run.id, 'Submit while parked')
+
+    await driveToLiveIdle(harness.runtime)
     expect(pointerCount(harness.write)).toBe(1)
+    // Parking unmounts the renderer leaf but intentionally leaves the PTY alive.
+    harness.runtime.syncWindowGraph(1, { tabs: [], leaves: [] })
+
+    await vi.advanceTimersByTimeAsync(500)
+
+    expect(harness.write.mock.calls.filter(([, payload]) => payload === '\r')).toHaveLength(1)
+    expect(db.getMessageById(message.id)?.delivered_at).toEqual(expect.any(String))
+    db.close()
+  })
+
+  it.each([
+    ['working', '\x1b]0;Codex working\x07'],
+    ['permission', '\x1b]0;Codex waiting for permission\x07']
+  ])('does not submit a cold-parked pointer after the agent becomes %s', async (_state, title) => {
+    vi.useFakeTimers()
+    const db = createDatabase('orca-mailbox-cold-park-transition-')
+    const harness = createRuntime(db)
+    const run = createBoundRun(db, 'Cold-park transition Run')
+    const message = insertDirectRunMessage(db, run.id, 'Do not submit while unavailable')
+
+    await driveToLiveIdle(harness.runtime)
+    expect(pointerCount(harness.write)).toBe(1)
+    harness.runtime.syncWindowGraph(1, { tabs: [], leaves: [] })
+    harness.runtime.onPtyData(PTY_ID, title, 3)
+
+    await vi.advanceTimersByTimeAsync(500)
+
+    expect(harness.write.mock.calls.filter(([, payload]) => payload === '\r')).toHaveLength(0)
+    expect(db.getMessageById(message.id)?.delivered_at).toBeNull()
     db.close()
   })
 
@@ -623,11 +664,11 @@ describe('orchestration notification mailbox consistency', () => {
     await driveToLiveIdle(first.runtime)
     await vi.advanceTimersByTimeAsync(500)
     expect(pointerCount(first.write)).toBe(1)
-    expect(db.getMessageById(message.id)?.delivered_at).toEqual(expect.any(String))
+    expect(db.getMessageById(message.id)?.delivered_at).toBeNull()
 
     const restarted = createRuntime(db)
     await driveToLiveIdle(restarted.runtime)
-    expect(pointerCount(restarted.write)).toBe(0)
+    expect(pointerCount(restarted.write)).toBe(1)
     db.close()
   })
 

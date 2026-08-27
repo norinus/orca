@@ -40,7 +40,8 @@ describe('agent prompt submission verification', () => {
     let current = activity()
     const verification = verifyAgentPromptSubmission({
       baseline: current,
-      readActivity: () => current
+      readActivity: () => current,
+      allowOutputEvidence: false
     })
 
     current = activity({ workingSequence: 5, status: 'working' })
@@ -164,7 +165,8 @@ describe('agent prompt submission verification', () => {
     let current = activity()
     const verification = verifyAgentPromptSubmission({
       baseline: current,
-      readActivity: () => current
+      readActivity: () => current,
+      allowOutputEvidence: false
     })
 
     // No workingSequence edge: the window-gated synthetic title never ran (hidden window/headless).
@@ -217,6 +219,22 @@ describe('agent prompt submission verification', () => {
     await vi.advanceTimersByTimeAsync(50)
 
     await expect(verification).resolves.toBeUndefined()
+  })
+
+  it('does not accept existing-turn output as durable submission evidence', async () => {
+    vi.useFakeTimers()
+    let current = activity({ status: 'working' })
+    const verification = verifyAgentPromptSubmission({
+      baseline: current,
+      readActivity: () => current,
+      allowOutputEvidence: false
+    })
+    const rejected = expect(verification).rejects.toThrow('agent_prompt_stalled')
+
+    current = activity({ status: 'working', outputSequence: 8 })
+    await vi.advanceTimersByTimeAsync(AGENT_PROMPT_EFFECT_TIMEOUT_MS)
+
+    await rejected
   })
 
   it('does not accept pane output when the agent was idle at submit', async () => {

@@ -69,6 +69,9 @@ export async function readLegacyFederatedTerminal(args: {
         : encodeWorkerOutputCursor(args.dispatchId, 'terminal', sourceIdentity, nextPosition),
     status: { worker: args.workerState, terminal: remote.terminal.status },
     fallbackReason: 'remote_capability_unavailable' as const,
+    sourceExact: false,
+    contentComplete: false,
+    clipping: ['terminal_fallback'],
     warnings: [],
     server: { environmentId: args.server.environmentId, name: args.server.name },
     remoteRuntimeEpoch: remote.runtimeEpoch

@@ -185,12 +185,33 @@ describe('orchestration worker release recovery', () => {
     ).resolves.toMatchObject({ state: 'release_unknown' })
     const read = (await call('orchestration.workerRead', { dispatch: dispatchId })) as {
       archived?: boolean
+      status: { terminal: string }
       terminal: { tail: string[] }
     }
     expect(read).toMatchObject({
       archived: true,
+      status: { terminal: 'unknown', liveness: 'unverifiable' },
       terminal: { tail: ['worker output line 1', 'worker output line 2'] }
     })
+  })
+
+  it('observes a still-releasing terminal before projecting archived output', async () => {
+    setup()
+    const { dispatchId } = await startSettledWorker()
+    vi.mocked(runtime.closeTerminal).mockRejectedValueOnce(new Error('Multiplexer disposed'))
+
+    await expect(
+      call('orchestration.workerRelease', { dispatch: dispatchId })
+    ).resolves.toMatchObject({ state: 'release_pending' })
+    expect(db.getWorkerTerminalResourceByOwner(dispatchId)?.release_state).toBe('releasing')
+
+    await expect(call('orchestration.workerRead', { dispatch: dispatchId })).resolves.toMatchObject(
+      {
+        archived: true,
+        status: { terminal: 'running', liveness: 'live' }
+      }
+    )
+    expect(runtime.showTerminal).toHaveBeenCalled()
   })
 
   it('never touches resources without requested releases', async () => {

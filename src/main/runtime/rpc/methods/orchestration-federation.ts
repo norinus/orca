@@ -237,7 +237,7 @@ export const ORCHESTRATION_FEDERATION_ATTACH_METHODS: RpcMethod[] = [
           effects
         })
         failedStage = 'dispatch_input'
-        await runtime.sendTerminalAgentPrompt(
+        const prompt = await runtime.sendTerminalAgentPrompt(
           terminalHandle,
           buildDispatchPreamble({
             taskId: params.taskId,
@@ -251,7 +251,12 @@ export const ORCHESTRATION_FEDERATION_ATTACH_METHODS: RpcMethod[] = [
             // host's code, against this host's cap.
             canDispatchSubWorkers: (params.depth ?? 1) < runtime.getNestedWorkerMaxDepth(),
             cliCommand: runtime.getTerminalOrchestrationCliCommand(terminalHandle)
-          })
+          }),
+          {
+            acceptQueued: true,
+            observationTimeoutMs: 0,
+            requestId: orchestrationMutation.requestId
+          }
         )
         effects.push({
           kind: 'dispatch_input',
@@ -271,6 +276,7 @@ export const ORCHESTRATION_FEDERATION_ATTACH_METHODS: RpcMethod[] = [
           setup,
           launch: launch.receipt,
           effects,
+          ...(prompt.prompt ? { prompt: prompt.prompt } : {}),
           residualResources: []
         }
       } catch (error) {

@@ -1043,6 +1043,22 @@
             "identitySha256": "9ca228137b9a442b98c761aa07adecc2265708132ab175ad7e22b163fdc0bd7f"
           }
         ]
+      },
+      {
+        "releaseRevision": 29,
+        "packageDigest": "4414b71d3d89607858d3ed9f742c6d4c4ed5da2083a4173b6972f287850d12bb",
+        "gitTreeSha": "0e6ab1894b94be08d40702b2e639148e72f9a750",
+        "files": [
+          {
+            "path": "SKILL.md",
+            "size": 3753,
+            "executable": false,
+            "classification": "text",
+            "exactSha256": "9eb793c8654862bf06d649e3a81d4a6832d2f35f04d2caac52f83f6deae58481",
+            "textNormalizedSha256": "9eb793c8654862bf06d649e3a81d4a6832d2f35f04d2caac52f83f6deae58481",
+            "identitySha256": "9eb793c8654862bf06d649e3a81d4a6832d2f35f04d2caac52f83f6deae58481"
+          }
+        ]
       }
     ],
     "mobile-fit-debug": [

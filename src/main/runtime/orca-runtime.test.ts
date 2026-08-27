@@ -44279,7 +44279,11 @@ describe('OrcaRuntimeService', () => {
         dispatchStatus: 'dispatched',
         taskTitle: 'coordinator-created work',
         displayName: 'coordinator-created work',
-        orchestrationRunId: runA.id
+        orchestrationRunId: runA.id,
+        attention: {
+          categories: ['unverifiable'],
+          requiresAction: true
+        }
       })
     } finally {
       db.close()
@@ -44314,6 +44318,7 @@ describe('OrcaRuntimeService', () => {
       const getTask = vi.spyOn(db, 'getTask')
       const getRun = vi.spyOn(db, 'getRun')
       const getActiveCoordinatorRun = vi.spyOn(db, 'getActiveCoordinatorRun')
+      const getWorkerAttentionFacts = vi.spyOn(db, 'getWorkerAttentionFacts')
       runtime.setOrchestrationDb(db)
       runtime.attachWindow(1)
 
@@ -44341,7 +44346,8 @@ describe('OrcaRuntimeService', () => {
         latestDispatch: getLatestDispatchForTerminal.mock.calls.length,
         task: getTask.mock.calls.length,
         run: getRun.mock.calls.length,
-        legacyCoordinator: getActiveCoordinatorRun.mock.calls.length
+        legacyCoordinator: getActiveCoordinatorRun.mock.calls.length,
+        attention: getWorkerAttentionFacts.mock.calls.length
       }
 
       db.completeDispatch(dispatch.id)
@@ -44352,7 +44358,8 @@ describe('OrcaRuntimeService', () => {
         getLatestDispatchForTerminal,
         getTask,
         getRun,
-        getActiveCoordinatorRun
+        getActiveCoordinatorRun,
+        getWorkerAttentionFacts
       ]) {
         query.mockClear()
       }
@@ -44363,7 +44370,8 @@ describe('OrcaRuntimeService', () => {
         latestDispatch: getLatestDispatchForTerminal.mock.calls.length,
         task: getTask.mock.calls.length,
         run: getRun.mock.calls.length,
-        legacyCoordinator: getActiveCoordinatorRun.mock.calls.length
+        legacyCoordinator: getActiveCoordinatorRun.mock.calls.length,
+        attention: getWorkerAttentionFacts.mock.calls.length
       }
       expect({
         active: {
@@ -44381,6 +44389,7 @@ describe('OrcaRuntimeService', () => {
           task: 1,
           run: 1,
           legacyCoordinator: 0,
+          attention: 0,
           total: 201
         },
         historical: {
@@ -44389,11 +44398,82 @@ describe('OrcaRuntimeService', () => {
           task: 0,
           run: 0,
           legacyCoordinator: 0,
+          attention: 0,
           total: 200
         }
       })
     } finally {
       vi.useRealTimers()
+      db.close()
+    }
+  })
+
+  it('batches attention queries across unchanged graph publishes', () => {
+    const runtime = new OrcaRuntimeService(store)
+    const terminals = Array.from({ length: 12 }, (_, index) => ({
+      tabId: `tab-attention-batch-${index}`,
+      leafId: `10000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+      ptyId: `pty-attention-batch-${index}`,
+      paneRuntimeId: index + 1
+    }))
+    const handles = terminals.map((terminal) => runtime.preAllocateHandleForPty(terminal.ptyId))
+    const db = new OrchestrationDb(':memory:')
+    try {
+      const run = db.createRun({
+        objective: 'bounded attention query oracle',
+        coordinatorHandle: 'term_attention_coordinator',
+        coordinatorPaneKey: makePaneKey(
+          'tab-attention-coordinator',
+          '20000000-0000-4000-8000-000000000000'
+        )
+      })
+      for (const [index, terminal] of terminals.entries()) {
+        const task = db.createTask({ spec: `worker ${index}`, runId: run.id })
+        createRootDispatch(
+          db,
+          task.id,
+          handles[index],
+          makePaneKey(terminal.tabId, terminal.leafId)
+        )
+      }
+      const getWorkerAttentionFacts = vi.spyOn(db, 'getWorkerAttentionFacts')
+      const prepare = vi.spyOn(db.db, 'prepare')
+      runtime.setOrchestrationDb(db)
+      runtime.attachWindow(1)
+      const graph = {
+        tabs: terminals.map((terminal) => ({
+          tabId: terminal.tabId,
+          worktreeId: TEST_WORKTREE_ID,
+          title: terminal.tabId,
+          activeLeafId: terminal.leafId,
+          layout: null
+        })),
+        leaves: terminals.map((terminal) => ({
+          tabId: terminal.tabId,
+          worktreeId: TEST_WORKTREE_ID,
+          leafId: terminal.leafId,
+          paneRuntimeId: terminal.paneRuntimeId,
+          ptyId: terminal.ptyId,
+          paneTitle: null
+        }))
+      }
+
+      runtime.syncWindowGraph(1, graph)
+      prepare.mockClear()
+      getWorkerAttentionFacts.mockClear()
+      const unchanged = runtime.syncWindowGraph(1, graph)
+
+      const attentionSql = prepare.mock.calls
+        .map(([sql]) => sql)
+        .filter(
+          (sql) =>
+            (sql.includes('AS pending_input') && sql.includes('json_each(?)')) ||
+            (sql.includes('attempt_observation_facts') && sql.includes('json_each(?)'))
+        )
+      expect(Object.keys(unchanged.agentOrchestrationByPaneKey ?? {})).toHaveLength(12)
+      expect(getWorkerAttentionFacts).not.toHaveBeenCalled()
+      expect(attentionSql).toHaveLength(2)
+    } finally {
       db.close()
     }
   })

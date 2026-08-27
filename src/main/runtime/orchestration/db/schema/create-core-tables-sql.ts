@@ -109,6 +109,42 @@ CREATE TABLE IF NOT EXISTS mutation_caller_identities (
   caller_fingerprint  TEXT NOT NULL UNIQUE
 );
 
+-- Append-only lifecycle audit facts. Legacy status enums remain unchanged;
+-- richer observation/projection work can consume this table in a later slice.
+CREATE TABLE IF NOT EXISTS lifecycle_transition_receipts (
+  id          TEXT PRIMARY KEY,
+  entity      TEXT NOT NULL CHECK(entity IN ('task', 'dispatch', 'worker')),
+  entity_id   TEXT NOT NULL,
+  from_state  TEXT NOT NULL,
+  to_state    TEXT NOT NULL,
+  kind        TEXT NOT NULL DEFAULT 'lifecycle_transition',
+  details     TEXT,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_lifecycle_transition_receipts_entity
+  ON lifecycle_transition_receipts(entity, entity_id, created_at);
+
+-- Attempt evidence stays additive so old Task/Dispatch/worker CHECK enums remain wire-compatible.
+CREATE TABLE IF NOT EXISTS attempt_observation_facts (
+  id                    TEXT PRIMARY KEY,
+  dispatch_id           TEXT NOT NULL,
+  task_id               TEXT NOT NULL,
+  sequence              INTEGER NOT NULL,
+  authority_id          TEXT NOT NULL,
+  authority_clock       TEXT NOT NULL,
+  facet                 TEXT NOT NULL,
+  payload               TEXT NOT NULL,
+  source_observed_at    INTEGER,
+  execution_received_at INTEGER,
+  home_received_at      INTEGER NOT NULL,
+  created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(dispatch_id, sequence)
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempt_observation_facts_projection
+  ON attempt_observation_facts(dispatch_id, facet, sequence);
+
 CREATE TABLE IF NOT EXISTS worker_dispatches (
   dispatch_id            TEXT PRIMARY KEY,
   runtime_epoch          TEXT,
@@ -138,6 +174,8 @@ CREATE TABLE IF NOT EXISTS worker_terminal_resources (
   terminal_handle          TEXT NOT NULL,
   pane_key                 TEXT,
   process_incarnation      TEXT,
+  endpoint_id              TEXT,
+  endpoint_incarnation     TEXT,
   host_scope               TEXT,
   ownership_state          TEXT NOT NULL DEFAULT 'owned'
     CHECK(ownership_state IN ('owned', 'transferred', 'user_owned', 'external', 'released')),
@@ -149,6 +187,8 @@ CREATE TABLE IF NOT EXISTS worker_terminal_resources (
   release_requested_at     TEXT,
   release_completed_at     TEXT,
   release_error            TEXT,
+  recovery_attempt_count   INTEGER NOT NULL DEFAULT 0,
+  last_recovery_at         TEXT,
   archive_source           TEXT,
   archive_status           TEXT,
   created_at               TEXT NOT NULL DEFAULT (datetime('now')),
